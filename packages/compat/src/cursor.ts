@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events'
 import { DatabaseError, type FieldDescription } from '@pg-neo/protocol'
 import { resolveParamOids, type WireFormat } from '@pg-neo/types'
-import { Cursor as PgNextCursor, type RawBatchConnection } from 'pg-neo'
+import { Cursor as PgNeoCursor, type RawBatchConnection } from 'pg-neo'
 import { Result, toCompatField } from './result.js'
 import type { CompatWireConnection, Submittable } from './submittable.js'
 import { buildCompatTypeRegistry, type CustomTypesConfig, type TypeOverrides } from './types.js'
@@ -35,7 +35,7 @@ export class Cursor<T = Record<string, unknown>>
   readonly values: readonly unknown[]
   readonly config: CursorConfig
 
-  private nativeCursor: PgNextCursor<T> | undefined
+  private nativeCursor: PgNeoCursor<T> | undefined
   private wireConn: CompatWireConnection | undefined
   private wireReading = false
   private wireExhausted = false
@@ -92,13 +92,13 @@ export class Cursor<T = Record<string, unknown>>
     }
   }
 
-  /** @internal Attaches to native `pg-neo` `Connection` via `PgNextCursor`. */
+  /** @internal Attaches to native `pg-neo` `Connection` via `PgNeoCursor`. */
   _attachConnection(
     conn: RawBatchConnection,
     clientTypes?: CustomTypesConfig | TypeOverrides
   ): void {
     const registry = buildCompatTypeRegistry(this.config.types ?? clientTypes)
-    this.nativeCursor = new PgNextCursor<T>(conn, this.text, this.values, {
+    this.nativeCursor = new PgNeoCursor<T>(conn, this.text, this.values, {
       rowMode: this.config.rowMode,
       binaryMode: this.config.binary,
       types: registry,

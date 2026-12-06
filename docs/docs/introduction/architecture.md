@@ -36,7 +36,7 @@ Instead of mutating a process-global parser table (`pg.types.setTypeParser`), `@
 
 ### 4. Structured failure semantics
 
-Every runtime error class in `pg-neo/errors` inherits from `PgNextError`, `ProtocolError`, or `DatabaseError` and exposes:
+Every runtime error class in `pg-neo/errors` inherits from `PgNeoError`, `ProtocolError`, or `DatabaseError` and exposes:
 
 - `code`: machine-readable driver or SQLSTATE code
 - `outcome`: `'not-sent' | 'unknown' | 'server-error' | 'cancelled'`

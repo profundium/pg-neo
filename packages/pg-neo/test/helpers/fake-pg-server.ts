@@ -145,7 +145,7 @@ export class FakePgServer {
   constructor(private readonly options: FakePgServerOptions = {}) {
     this.processId = options.processId ?? 4242
     this.secretKey = Buffer.from(options.secretKey ?? Buffer.from([1, 2, 3, 4, 5, 6, 7, 8]))
-    this.server = net.createServer((socket) => this.handleSocket(socket))
+    this.server = net.createServer({ noDelay: true }, (socket) => this.handleSocket(socket))
   }
 
   async start(): Promise<number> {

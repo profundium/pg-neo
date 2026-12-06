@@ -129,16 +129,16 @@ const result = await pool.tx(
 
 `pg-neo` exposes dedicated subpaths so bundlers and runtimes only load what they use:
 
-| Subpath                    | Contents                                                                                                                                           |
-| -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `pg-neo`                   | `Connection`, `resolveConnectionConfig`, `escapeIdentifier`, `escapeLiteral`, `PreparedStatementCache`, auth & transport utilities                 |
-| `pg-neo/pool`              | `Pool`, `PoolClient`, `Transaction`, `ClusterPool`, `classifyQueryRole`, `WaitQueue`                                                               |
-| `pg-neo/cursor`            | `Cursor` (`AsyncIterable`, `AsyncDisposable`)                                                                                                      |
-| `pg-neo/stream`            | `QueryStream` (Node `Readable` stream + `AsyncDisposable`)                                                                                         |
-| `pg-neo/errors`            | `DatabaseError`, `ProtocolError`, `PgNextError`, `ConnectionError`, `AuthenticationError`, `QueryAbortedError`, `BudgetExceededError`, `PoolError` |
-| `pg-neo/protocol`          | Re-export of `@pg-neo/protocol`                                                                                                                    |
-| `pg-neo/types`             | Re-export of `@pg-neo/types`                                                                                                                       |
-| `pg-neo/connection-string` | Re-export of `@pg-neo/connection-string`                                                                                                           |
+| Subpath                    | Contents                                                                                                                                          |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `pg-neo`                   | `Connection`, `resolveConnectionConfig`, `escapeIdentifier`, `escapeLiteral`, `PreparedStatementCache`, auth & transport utilities                |
+| `pg-neo/pool`              | `Pool`, `PoolClient`, `Transaction`, `ClusterPool`, `classifyQueryRole`, `WaitQueue`                                                              |
+| `pg-neo/cursor`            | `Cursor` (`AsyncIterable`, `AsyncDisposable`)                                                                                                     |
+| `pg-neo/stream`            | `QueryStream` (Node `Readable` stream + `AsyncDisposable`)                                                                                        |
+| `pg-neo/errors`            | `DatabaseError`, `ProtocolError`, `PgNeoError`, `ConnectionError`, `AuthenticationError`, `QueryAbortedError`, `BudgetExceededError`, `PoolError` |
+| `pg-neo/protocol`          | Re-export of `@pg-neo/protocol`                                                                                                                   |
+| `pg-neo/types`             | Re-export of `@pg-neo/types`                                                                                                                      |
+| `pg-neo/connection-string` | Re-export of `@pg-neo/connection-string`                                                                                                          |
 
 ## Next steps
 

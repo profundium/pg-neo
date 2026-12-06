@@ -4,7 +4,7 @@ Entrypoint: `pg-neo/errors` (also re-exported from `pg-neo`)
 
 ## Retry Certainty Model (`ErrorOutcome`)
 
-`PgNextError` (driver errors), `DatabaseError`, and `ProtocolError` expose structured outcome metadata:
+`PgNeoError` (driver errors), `DatabaseError`, and `ProtocolError` expose structured outcome metadata:
 
 ```ts
 export type ErrorOutcome = 'not-sent' | 'unknown' | 'server-error' | 'cancelled'

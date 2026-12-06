@@ -78,7 +78,7 @@ export default defineConfig({
         items: [
           { text: 'Getting started', link: '/docs/introduction/getting-started' },
           { text: 'Architecture', link: '/docs/introduction/architecture' },
-          { text: 'Why pg-neo?', link: '/docs/introduction/why-pg-next' },
+          { text: 'Why pg-neo?', link: '/docs/introduction/why-pg-neo' },
         ],
       },
       {

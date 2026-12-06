@@ -23,7 +23,7 @@
       "extra-files": [
         {
           "type": "json",
-          "path": "packages/pg-next/package.json",
+          "path": "packages/pg-neo/package.json",
           "jsonpath": "$.version"
         },
         {

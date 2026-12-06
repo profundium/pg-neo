@@ -20,7 +20,7 @@
   "repository": {
     "type": "git",
     "url": "git+https://github.com/profundium/pg-neo.git",
-    "directory": "packages/pg-next"
+    "directory": "packages/pg-neo"
   },
   "homepage": "https://profundium.github.io/pg-neo/",
   "bugs": {

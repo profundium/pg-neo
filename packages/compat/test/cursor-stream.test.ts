@@ -19,6 +19,16 @@ function makeField(name: string, dataTypeID = 23): FieldDescription {
   }
 }
 
+async function waitFor(predicate: () => boolean, timeoutMs = 2000): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (!predicate()) {
+    if (Date.now() >= deadline) {
+      return
+    }
+    await new Promise((r) => setTimeout(r, 5))
+  }
+}
+
 describe('@pg-neo/compat Cursor and QueryStream', () => {
   const servers: FakePgServer[] = []
   const clients: Client[] = []
@@ -129,7 +139,7 @@ describe('@pg-neo/compat Cursor and QueryStream', () => {
       streamed.push(row.id)
     }
     expect(streamed).toEqual([1, 2, 3, 4, 5])
-    await new Promise((r) => setTimeout(r, 20))
+    await waitFor(() => pool.idleCount === 1)
     expect(pool.idleCount).toBe(1)
 
     // Early destroy releases pool client and leaves pool usable.
@@ -141,7 +151,7 @@ describe('@pg-neo/compat Cursor and QueryStream', () => {
       early.destroy()
       break
     }
-    await new Promise((r) => setTimeout(r, 20))
+    await waitFor(() => pool.idleCount === 1)
     expect(pool.idleCount).toBe(1)
 
     await pool.end()

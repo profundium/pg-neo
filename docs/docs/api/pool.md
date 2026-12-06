@@ -73,7 +73,7 @@ export interface TransactionOptions {
 Inside `pool.tx(async (tx) => { ... })`:
 
 - `tx.query(...)` and `tx.pipeline(...)` execute within the transaction block.
-- `tx.savepoint(fn)` (aliased as `tx.tx(fn)`) allocates an internal counter `SAVEPOINT pg_next_sp_N`, executes `fn`, runs `RELEASE SAVEPOINT` on resolve or `ROLLBACK TO SAVEPOINT` on throw.
+- `tx.savepoint(fn)` (aliased as `tx.tx(fn)`) allocates an internal counter `SAVEPOINT pg_neo_sp_N`, executes `fn`, runs `RELEASE SAVEPOINT` on resolve or `ROLLBACK TO SAVEPOINT` on throw.
 - When `retry` is configured and the top-level block throws a transient error (`40001` serialization failure or `40P01` deadlock by default), `runTransactionWithRetry` rolls back, waits with exponential jittered backoff, and restarts the transaction.
 
 ## `ClusterPool`

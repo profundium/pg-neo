@@ -197,7 +197,7 @@ describe('dialEndpoint transport coverage', () => {
     )
 
     const unixCfg = resolveConnectionConfig({
-      host: '/tmp/nonexistent-pg-next-test-dir',
+      host: '/tmp/nonexistent-pg-neo-test-dir',
       port: 5432,
       sslmode: 'disable',
     })

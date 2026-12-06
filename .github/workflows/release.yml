@@ -75,14 +75,14 @@ jobs:
 
       - name: Copy README and LICENSE into packages
         run: |
-          cp README.md packages/pg-next/README.md
+          cp README.md packages/pg-neo/README.md
           for dir in packages/*; do
             cp LICENSE "$dir/LICENSE"
           done
 
       - name: Publish packages to npm (OIDC Trusted Publishing)
         run: |
-          VERSION=$(node -p "require('./packages/pg-next/package.json').version")
+          VERSION=$(node -p "require('./packages/pg-neo/package.json').version")
           if [[ "$VERSION" == *-* ]]; then
             PRERELEASE_ID=$(echo "$VERSION" | sed -E 's/^[^-]+-([A-Za-z]+).*/\1/')
             NPM_TAG="${PRERELEASE_ID:-next}"

@@ -7,5 +7,5 @@ docs/.vitepress/cache/
 docs/.vitepress/dist/
 *.tsbuildinfo
 .DS_Store
-packages/pg-next/README.md
+packages/pg-neo/README.md
 packages/*/LICENSE

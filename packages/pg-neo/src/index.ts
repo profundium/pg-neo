@@ -39,7 +39,7 @@ export {
   DatabaseError,
   type DatabaseErrorFields,
   type ErrorOutcome,
-  PgNextError,
+  PgNeoError,
   PoolError,
   type PoolErrorCode,
   ProtocolError,

@@ -1,8 +1,8 @@
 import { EventEmitter } from 'node:events'
 import {
   type Connection,
-  Pool as PgNextPool,
-  type PoolConfig as PgNextPoolConfig,
+  Pool as PgNeoPool,
+  type PoolConfig as PgNeoPoolConfig,
   type PoolHooks,
 } from 'pg-neo'
 import {
@@ -30,10 +30,10 @@ import {
   toError,
 } from './utils.js'
 
-export interface PoolConfig extends Omit<PgNextPoolConfig, 'types' | 'binaryMode'> {
+export interface PoolConfig extends Omit<PgNeoPoolConfig, 'types' | 'binaryMode'> {
   binary?: boolean | undefined
   binaryMode?: boolean | undefined
-  types?: CustomTypesConfig | TypeOverrides | PgNextPoolConfig['types'] | undefined
+  types?: CustomTypesConfig | TypeOverrides | PgNeoPoolConfig['types'] | undefined
   maxUses?: number | undefined
   idleTimeoutMillis?: number | undefined
   allowExitOnIdle?: boolean | undefined
@@ -77,7 +77,7 @@ function attachLeasedClientRelease(client: PoolClient): (err?: Error) => void {
 /** `pg` v8 compatible `Pool` wrapping `pg-neo` `Pool`, with `PoolClient instanceof Client`. */
 export class Pool extends EventEmitter implements AsyncDisposable {
   readonly options: PoolConfig
-  private readonly nativePool: PgNextPool
+  private readonly nativePool: PgNeoPool
   private readonly maxUses: number
   private readonly typesConfig: TypeOverrides | undefined
   private readonly connClients = new WeakMap<Connection, Client>()
@@ -97,8 +97,8 @@ export class Pool extends EventEmitter implements AsyncDisposable {
     this.maxUses = config?.maxUses ?? 0
     this.typesConfig = normalizeTypeOverrides(config?.types)
 
-    const pgNextConfig = applyCompatDefaults(config, 'pool')
-    pgNextConfig.types = buildCompatTypeRegistry(this.typesConfig)
+    const pgNeoConfig = applyCompatDefaults(config, 'pool')
+    pgNeoConfig.types = buildCompatTypeRegistry(this.typesConfig)
 
     const hooks: PoolHooks = {
       onCreate: (conn) => {
@@ -134,9 +134,9 @@ export class Pool extends EventEmitter implements AsyncDisposable {
       },
     }
 
-    const finalPoolConfig = copyOwnProps(pgNextConfig)
+    const finalPoolConfig = copyOwnProps(pgNeoConfig)
     finalPoolConfig.hooks = hooks
-    this.nativePool = new PgNextPool(finalPoolConfig)
+    this.nativePool = new PgNeoPool(finalPoolConfig)
   }
 
   get totalCount(): number {
@@ -240,7 +240,7 @@ export class Pool extends EventEmitter implements AsyncDisposable {
   }
 
   private async performConnect(): Promise<PoolClient> {
-    let nativeClient: Awaited<ReturnType<PgNextPool['connect']>>
+    let nativeClient: Awaited<ReturnType<PgNeoPool['connect']>>
     try {
       nativeClient = await this.nativePool.connect()
     } catch (err) {

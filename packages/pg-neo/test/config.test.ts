@@ -55,7 +55,7 @@ describe('resolveConnectionConfig', () => {
   })
 
   it('reads sslrootcert, sslcert, and sslkey files while preserving inline PEM strings', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'pg-next-ssl-'))
+    const dir = mkdtempSync(join(tmpdir(), 'pg-neo-ssl-'))
     try {
       const caPath = join(dir, 'ca.pem')
       const certPath = join(dir, 'client.crt')

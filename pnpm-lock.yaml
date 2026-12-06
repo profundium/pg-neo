@@ -40,11 +40,11 @@ importers:
         version: link:../types
       pg-neo:
         specifier: workspace:*
-        version: link:../pg-next
+        version: link:../pg-neo
 
   packages/connection-string: {}
 
-  packages/pg-next:
+  packages/pg-neo:
     dependencies:
       '@pg-neo/connection-string':
         specifier: workspace:*

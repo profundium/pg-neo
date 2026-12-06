@@ -1,6 +1,6 @@
 import type { FieldDescription } from '@pg-neo/protocol'
 import type { TypeRegistry } from '@pg-neo/types'
-import type { ConnectionConfig, PoolConfig as PgNextPoolConfig } from 'pg-neo'
+import type { ConnectionConfig, PoolConfig as PgNeoPoolConfig } from 'pg-neo'
 import type { ClientConfig } from './client.js'
 import { defaults } from './defaults.js'
 import type { PoolConfig } from './pool.js'
@@ -70,11 +70,11 @@ export function applyCompatDefaults(
   input: string | ClientConfig | undefined,
   target: 'connection'
 ): ConnectionConfig
-export function applyCompatDefaults(input: PoolConfig | undefined, target: 'pool'): PgNextPoolConfig
+export function applyCompatDefaults(input: PoolConfig | undefined, target: 'pool'): PgNeoPoolConfig
 export function applyCompatDefaults(
   input: string | ClientConfig | PoolConfig | undefined,
   target: 'connection' | 'pool'
-): ConnectionConfig | PgNextPoolConfig {
+): ConnectionConfig | PgNeoPoolConfig {
   const cfg = (
     typeof input === 'string' ? { connectionString: input } : copyOwnProps(input)
   ) as CompatConfig
@@ -90,7 +90,7 @@ export function applyCompatDefaults(
   applyConnectionTimeoutDefault(cfg)
   applyBinaryModeDefault(cfg)
 
-  return target === 'pool' ? (cfg as PgNextPoolConfig) : (cfg as ConnectionConfig)
+  return target === 'pool' ? (cfg as PgNeoPoolConfig) : (cfg as ConnectionConfig)
 }
 
 function applyEndpointDefaults(cfg: CompatConfig): void {

@@ -297,9 +297,10 @@ describe('@pg-neo/compat Client, Query, types, defaults, utils', () => {
     expect(client.getTransactionStatus()).toBe('I')
 
     const slow = client.query('SELECT SLOW')
+    const slowRejection = expect(slow).rejects.toBeInstanceOf(DatabaseError)
     await new Promise((r) => setTimeout(r, 15))
     await client.cancel(client, slow)
-    await expect(slow).rejects.toBeInstanceOf(DatabaseError)
+    await slowRejection
     expect(server.cancelRequests.length).toBeGreaterThanOrEqual(1)
 
     await new Promise<void>((resolve, reject) => {
@@ -609,6 +610,17 @@ describe('@pg-neo/compat Client, Query, types, defaults, utils', () => {
 
     // External handle*-based Submittable (like pg-cursor / pg-copy-streams)
     const events: string[] = []
+    let resolveReady: (() => void) | undefined
+    const readyPromise = new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(
+        () => reject(new Error('Timed out waiting for handleReadyForQuery')),
+        2000
+      )
+      resolveReady = () => {
+        clearTimeout(timer)
+        resolve()
+      }
+    })
     const handleSub = {
       submit(wire: CompatWireConnection) {
         events.push('submit')
@@ -625,11 +637,12 @@ describe('@pg-neo/compat Client, Query, types, defaults, utils', () => {
       },
       handleReadyForQuery() {
         events.push('readyForQuery')
+        resolveReady?.()
       },
     }
     const returned = knexClient.query(handleSub)
     expect(returned).toBe(handleSub)
-    await new Promise((r) => setTimeout(r, 40))
+    await readyPromise
     expect(events).toEqual([
       'submit',
       'rowDescription',

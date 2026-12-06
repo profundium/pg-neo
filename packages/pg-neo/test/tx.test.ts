@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { Connection } from '../src/connection.js'
-import { DatabaseError, PgNextError, PoolError, QueryAbortedError } from '../src/errors.js'
+import { DatabaseError, PgNeoError, PoolError, QueryAbortedError } from '../src/errors.js'
 import { buildBeginSql, runTransactionOnConnection, runTransactionWithRetry } from '../src/tx.js'
 import { FakePgServer } from './helpers/fake-pg-server.js'
 
@@ -90,10 +90,10 @@ describe('Transactions (tx, savepoints, retries)', () => {
       'SAVEPOINT sp_custom',
       'FAIL_INNER',
       'ROLLBACK TO SAVEPOINT sp_custom',
-      'SAVEPOINT pg_next_sp_1',
+      'SAVEPOINT pg_neo_sp_1',
       'SELECT 1',
       'SELECT 2',
-      'RELEASE SAVEPOINT pg_next_sp_1',
+      'RELEASE SAVEPOINT pg_neo_sp_1',
       'COMMIT',
     ])
 
@@ -136,7 +136,7 @@ describe('Transactions (tx, savepoints, retries)', () => {
           })
         }
         if (attempts === 2) {
-          throw new PgNextError('TRANSIENT', 'not sent', 'not-sent', true)
+          throw new PgNeoError('TRANSIENT', 'not sent', 'not-sent', true)
         }
         return 'committed'
       },
@@ -216,7 +216,7 @@ describe('Transactions (tx, savepoints, retries)', () => {
         return 'swallowed'
       })
     ).rejects.toSatisfy(
-      (err: unknown) => err instanceof PgNextError && err.code === 'TRANSACTION_ABORTED'
+      (err: unknown) => err instanceof PgNeoError && err.code === 'TRANSACTION_ABORTED'
     )
     expect(conn.txStatus).toBe('I')
     expect(executedSql).toEqual(['BEGIN', 'FAIL_TX', 'COMMIT'])
@@ -230,7 +230,7 @@ describe('Transactions (tx, savepoints, retries)', () => {
         return 'ok'
       })
     ).rejects.toSatisfy(
-      (err: unknown) => err instanceof PgNextError && err.code === 'TRANSACTION_ABORTED'
+      (err: unknown) => err instanceof PgNeoError && err.code === 'TRANSACTION_ABORTED'
     )
     expect(conn.txStatus).toBe('I')
     expect(executedSql).toEqual(['BEGIN', 'SELECT 1', 'COMMIT'])

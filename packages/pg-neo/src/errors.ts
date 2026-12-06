@@ -9,7 +9,7 @@ export {
 export type ErrorOutcome = 'not-sent' | 'unknown' | 'server-error' | 'cancelled'
 
 /** Base class for driver-originated errors in `pg-neo`. */
-export class PgNextError extends Error {
+export class PgNeoError extends Error {
   readonly code: string
   readonly outcome: ErrorOutcome
   readonly safeToRetry: boolean
@@ -39,7 +39,7 @@ export type ConnectionErrorCode =
   | 'ALL_HOSTS_FAILED'
 
 /** Transport or session-establishment failure. */
-export class ConnectionError extends PgNextError {
+export class ConnectionError extends PgNeoError {
   readonly host: string | undefined
   readonly port: number | undefined
   readonly errors: Error[] | undefined
@@ -70,7 +70,7 @@ export type AuthenticationErrorCode =
   | 'CHANNEL_BINDING_FAILED'
 
 /** Authentication or SCRAM/channel-binding verification failure. */
-export class AuthenticationError extends PgNextError {
+export class AuthenticationError extends PgNeoError {
   constructor(code: AuthenticationErrorCode, message: string, cause?: unknown) {
     super(code, message, 'not-sent', false, cause)
   }
@@ -79,7 +79,7 @@ export class AuthenticationError extends PgNextError {
 export type QueryAbortedErrorCode = 'QUERY_ABORTED' | 'QUERY_TIMEOUT'
 
 /** Query cancelled via `AbortSignal` or query timeout. */
-export class QueryAbortedError extends PgNextError {
+export class QueryAbortedError extends PgNeoError {
   constructor(
     code: QueryAbortedErrorCode,
     message: string,
@@ -96,7 +96,7 @@ export type BudgetExceededErrorCode =
   | 'MAX_QUEUE_DEPTH_EXCEEDED'
 
 /** Query aborted locally because a row, byte, or queue-depth budget was exceeded. */
-export class BudgetExceededError extends PgNextError {
+export class BudgetExceededError extends PgNeoError {
   readonly limit: number
   readonly actual: number
 
@@ -115,7 +115,7 @@ export type PoolErrorCode =
   | 'CLIENT_RELEASED'
 
 /** Connection pool lifecycle or checkout error. */
-export class PoolError extends PgNextError {
+export class PoolError extends PgNeoError {
   constructor(
     code: PoolErrorCode,
     message: string,

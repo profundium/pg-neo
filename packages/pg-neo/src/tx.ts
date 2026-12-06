@@ -1,5 +1,5 @@
 import type { Connection, PipelineOptions, QueryRequest, QueryResult } from './connection.js'
-import { DatabaseError, PgNextError, PoolError, QueryAbortedError } from './errors.js'
+import { DatabaseError, PgNeoError, PoolError, QueryAbortedError } from './errors.js'
 
 /** PostgreSQL transaction isolation levels. */
 export type IsolationLevel =
@@ -18,7 +18,7 @@ export interface TransactionRetryOptions {
   maxDelayMs?: number | undefined
   /** Whether to apply full jitter to the exponential delay. Default: `true`. */
   jitter?: boolean | undefined
-  /** Custom retry predicate overriding the default (`DatabaseError.safeToRetry || PgNextError.safeToRetry`). */
+  /** Custom retry predicate overriding the default (`DatabaseError.safeToRetry || PgNeoError.safeToRetry`). */
   shouldRetry?: ((error: unknown, attempt: number) => boolean) | undefined
 }
 
@@ -167,7 +167,7 @@ export class Transaction {
 function resolveSavepointName(customName: string | undefined, counter: { value: number }): string {
   if (customName === undefined) {
     counter.value++
-    return `pg_next_sp_${counter.value}`
+    return `pg_neo_sp_${counter.value}`
   }
   if (!SAVEPOINT_NAME_RE.test(customName)) {
     throw new TypeError(
@@ -200,7 +200,7 @@ export async function runTransactionOnConnection<R>(
     tx.markClosed()
     const commitRes = await conn.query({ text: 'COMMIT', prepare: false })
     if (commitRes.command === 'ROLLBACK') {
-      throw new PgNextError(
+      throw new PgNeoError(
         'TRANSACTION_ABORTED',
         'Transaction was rolled back by the server on COMMIT',
         'server-error',
@@ -233,7 +233,7 @@ function defaultShouldRetry(error: unknown): boolean {
   if (error instanceof DatabaseError) {
     return error.safeToRetry
   }
-  if (error instanceof PgNextError) {
+  if (error instanceof PgNeoError) {
     return error.safeToRetry
   }
   return false

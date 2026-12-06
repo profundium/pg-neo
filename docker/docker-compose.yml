@@ -4,7 +4,7 @@ services:
     environment:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres
-      POSTGRES_DB: pgnext_test
+      POSTGRES_DB: pgneo_test
     ports:
       - "54316:5432"
     healthcheck:
@@ -19,7 +19,7 @@ services:
     environment:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres
-      POSTGRES_DB: pgnext_test
+      POSTGRES_DB: pgneo_test
     ports:
       - "54318:5432"
     healthcheck:
@@ -38,7 +38,7 @@ services:
       DB_PASSWORD: postgres
       DB_HOST: pg16
       DB_PORT: 5432
-      DB_NAME: pgnext_test
+      DB_NAME: pgneo_test
       POOL_MODE: transaction
       AUTH_TYPE: scram-sha-256
       MAX_CLIENT_CONN: 100

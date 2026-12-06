@@ -26,7 +26,7 @@
     "docs:dev": "pnpm --dir docs dev",
     "docs:build": "pnpm --dir docs build",
     "docs:preview": "pnpm --dir docs preview",
-    "release:prepare": "cp README.md packages/pg-next/README.md && for d in packages/*; do cp LICENSE \"$d/LICENSE\"; done",
+    "release:prepare": "cp README.md packages/pg-neo/README.md && for d in packages/*; do cp LICENSE \"$d/LICENSE\"; done",
     "release:dry-run": "pnpm release:prepare && pnpm build && pnpm -r publish --dry-run --no-git-checks"
   },
   "devDependencies": {

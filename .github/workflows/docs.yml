@@ -34,7 +34,7 @@ jobs:
           node-version: 22
 
       - name: Install docs dependencies
-        run: pnpm --dir docs install --frozen-lockfile || pnpm --dir docs install
+        run: pnpm --dir docs install --ignore-workspace --frozen-lockfile
 
       - name: Build VitePress site
         env:
