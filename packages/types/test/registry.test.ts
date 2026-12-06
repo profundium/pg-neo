@@ -1,0 +1,272 @@
+import { describe, expect, it } from 'vitest'
+import { decodeUtf8Bytes } from '../src/arrays.js'
+import {
+  decodeTextBinary,
+  encodeInt4Binary,
+  encodeInt8Binary,
+  encodeUuidBinary,
+} from '../src/binary-codecs.js'
+import { OID } from '../src/oids.js'
+import { createTypeRegistry, resolveParamOids, wrapLegacyTypeParsers } from '../src/registry.js'
+import { formatDateText } from '../src/text-codecs.js'
+
+describe('TypeRegistry presets and codecs', () => {
+  it('pg8 preset matches pg v8 semantics (int8/numeric string, text default)', () => {
+    const reg = createTypeRegistry()
+    expect(reg.preset).toBe('pg8')
+    expect(reg.utcTimestamps).toBe(false)
+
+    expect(reg.decodeText(OID.INT8, '9007199254740993')).toBe('9007199254740993')
+    expect(reg.decodeBinary(OID.INT8, encodeInt8Binary(9007199254740993n))).toBe('9007199254740993')
+    expect(reg.decodeText(OID.NUMERIC, '12345.67890')).toBe('12345.67890')
+    expect(reg.decodeText(OID.INT8_ARRAY, '{1,2,NULL}')).toEqual(['1', '2', null])
+    expect(reg.decodeText(OID.BOOL, 't')).toBe(true)
+    expect(reg.decodeText(OID.INT4, '42')).toBe(42)
+
+    const ts = reg.decodeText(OID.TIMESTAMPTZ, '2024-01-02 03:04:05+00') as Date
+    expect(ts.toISOString()).toBe('2024-01-02T03:04:05.000Z')
+  })
+
+  it('modern preset returns BigInt for int8 and UTC Dates for date/timestamp', () => {
+    const reg = createTypeRegistry({ preset: 'modern' })
+    expect(reg.preset).toBe('modern')
+    expect(reg.utcTimestamps).toBe(true)
+
+    expect(reg.decodeText(OID.INT8, '9007199254740993')).toBe(9007199254740993n)
+    expect(reg.decodeBinary(OID.INT8, encodeInt8Binary(9007199254740993n))).toBe(9007199254740993n)
+    expect(reg.decodeText(OID.INT8_ARRAY, '{10,20,NULL}')).toEqual([10n, 20n, null])
+
+    const d = reg.decodeText(OID.DATE, '2024-05-01') as Date
+    expect(d.toISOString()).toBe('2024-05-01T00:00:00.000Z')
+    const ts = reg.decodeText(OID.TIMESTAMP, '2024-05-01 12:00:00') as Date
+    expect(ts.toISOString()).toBe('2024-05-01T12:00:00.000Z')
+
+    // decodeField dispatches both text and binary from Uint8Array wire slices
+    expect(reg.decodeField(OID.TEXT, 0, Buffer.from('abc', 'utf8'))).toBe('abc')
+    expect(
+      reg.decodeField(OID.UUID, 1, encodeUuidBinary('550e8400-e29b-41d4-a716-446655440000'))
+    ).toBe('550e8400-e29b-41d4-a716-446655440000')
+  })
+
+  it('supports immutable withCodecs, parser overrides, legacyParsers, and fallback', () => {
+    const base = createTypeRegistry()
+    const customOid = 99999
+    const extended = base.withCodecs([
+      {
+        oid: customOid,
+        decodeText: (s) => `custom:${s}`,
+        decodeBinary: (b) => b.byteLength,
+        encode: (v) => ({
+          oid: customOid,
+          format: 0,
+          value: Buffer.from(String(v), 'utf8'),
+        }),
+      },
+    ])
+
+    expect(base.getCodec(customOid)).toBeUndefined()
+    expect(extended.decodeText(customOid, 'x')).toBe('custom:x')
+    expect(extended.decodeBinary(customOid, new Uint8Array(5))).toBe(5)
+    expect(extended.hasBinaryCodec(customOid)).toBe(true)
+    expect(extended.hasBinaryCodec(123456)).toBe(false)
+    expect(extended.decodeText(123456, 'raw')).toBe('raw')
+    expect(() => extended.decodeBinary(123456, new Uint8Array(1))).toThrow(TypeError)
+    expect(extended.encodeParameter(77, { paramTypeOid: customOid }).value?.toString()).toBe('77')
+
+    const withParsers = createTypeRegistry({
+      parsers: {
+        [OID.INT4]: (s) => Number(s) * 2,
+        [OID.TEXT]: { text: (s) => s.toUpperCase(), binary: (b) => b.length },
+      },
+    })
+    expect(withParsers.decodeText(OID.INT4, '21')).toBe(42)
+    expect(withParsers.decodeText(OID.TEXT, 'hi')).toBe('HI')
+    expect(withParsers.decodeBinary(OID.TEXT, Buffer.from('abc'))).toBe(3)
+
+    const legacyAdapter = wrapLegacyTypeParsers(withParsers)
+    expect(legacyAdapter.getTypeParser(OID.INT4, 'text')?.('5')).toBe(10)
+    expect(legacyAdapter.getTypeParser(OID.TEXT, 'binary')?.(Buffer.from('abcd'))).toBe(4)
+
+    const fromLegacy = createTypeRegistry({ legacyParsers: legacyAdapter })
+    expect(fromLegacy.hasBinaryCodec(OID.TEXT)).toBe(true)
+    expect(fromLegacy.decodeText(OID.INT4, '7')).toBe(14)
+    expect(fromLegacy.decodeBinary(OID.TEXT, new Uint8Array(3))).toBe(3)
+  })
+
+  it('encodes parameters cleanly in both text and binary formats', () => {
+    const reg = createTypeRegistry({ preset: 'modern' })
+
+    expect(reg.encodeParameter(null)).toEqual({ oid: 0, format: 0, value: null })
+    expect(reg.encodeParameter(undefined, { paramTypeOid: OID.INT4 })).toEqual({
+      oid: OID.INT4,
+      format: 0,
+      value: null,
+    })
+
+    // Unhinted string preserves oid = 0 so PostgreSQL coerces uuid/enum/jsonb
+    const strText = reg.encodeParameter('550e8400-e29b-41d4-a716-446655440000', {
+      preferredFormat: 1,
+    })
+    expect(strText.oid).toBe(0)
+    expect(strText.format).toBe(0)
+
+    // Hinted string encodes binary for UUID, JSONB, TEXT
+    const uuidBin = reg.encodeParameter('550e8400-e29b-41d4-a716-446655440000', {
+      preferredFormat: 1,
+      paramTypeOid: OID.UUID,
+    })
+    expect(uuidBin.format).toBe(1)
+    expect(reg.decodeBinary(OID.UUID, uuidBin.value!)).toBe('550e8400-e29b-41d4-a716-446655440000')
+
+    const jsonbStrBin = reg.encodeParameter('{"k":1}', {
+      preferredFormat: 1,
+      paramTypeOid: OID.JSONB,
+    })
+    expect(jsonbStrBin.format).toBe(1)
+    expect(reg.decodeBinary(OID.JSONB, jsonbStrBin.value!)).toEqual({ k: 1 })
+
+    // Numbers & BigInt
+    const n4 = reg.encodeParameter(42, { preferredFormat: 1 })
+    expect(n4.oid).toBe(OID.INT4)
+    expect(reg.decodeBinary(OID.INT4, n4.value!)).toBe(42)
+
+    const n8 = reg.encodeParameter(9007199254740991, { preferredFormat: 1 })
+    expect(n8.oid).toBe(OID.INT8)
+
+    const nf = reg.encodeParameter(3.5, { preferredFormat: 1 })
+    expect(nf.oid).toBe(OID.FLOAT8)
+    expect(reg.decodeBinary(OID.FLOAT8, nf.value!)).toBe(3.5)
+
+    const hugeBigInt = reg.encodeParameter(123456789012345678901234567890n, {
+      preferredFormat: 1,
+    })
+    expect(hugeBigInt.oid).toBe(OID.NUMERIC)
+    expect(reg.decodeBinary(OID.NUMERIC, hugeBigInt.value!)).toBe('123456789012345678901234567890')
+
+    // Boolean & Bytea
+    const boolParam = reg.encodeParameter(true, { preferredFormat: 1 })
+    expect(reg.decodeBinary(OID.BOOL, boolParam.value!)).toBe(true)
+
+    const bytesParam = reg.encodeParameter(new Uint8Array([1, 2]), {
+      preferredFormat: 0,
+    })
+    expect(Buffer.from(bytesParam.value!).toString()).toBe('\\x0102')
+
+    // Dates in binary & text
+    const now = new Date('2024-08-10T14:15:16.789Z')
+    const tsBin = reg.encodeParameter(now, {
+      preferredFormat: 1,
+      paramTypeOid: OID.TIMESTAMPTZ,
+    })
+    expect((reg.decodeBinary(OID.TIMESTAMPTZ, tsBin.value!) as Date).toISOString()).toBe(
+      now.toISOString()
+    )
+
+    const dateBin = reg.encodeParameter(new Date('2024-08-10T00:00:00.000Z'), {
+      preferredFormat: 1,
+      paramTypeOid: OID.DATE,
+    })
+    expect((reg.decodeBinary(OID.DATE, dateBin.value!) as Date).toISOString()).toBe(
+      '2024-08-10T00:00:00.000Z'
+    )
+
+    // Objects & toPostgres
+    const jsonObjBin = reg.encodeParameter(
+      { ok: true },
+      { preferredFormat: 1, paramTypeOid: OID.JSONB }
+    )
+    expect(reg.decodeBinary(OID.JSONB, jsonObjBin.value!)).toEqual({ ok: true })
+
+    const customParam = reg.encodeParameter({
+      toPostgres: () => 'serialized-via-hook',
+    })
+    expect(Buffer.from(customParam.value!).toString()).toBe('serialized-via-hook')
+
+    // Arrays in binary and text
+    const arrBin = reg.encodeParameter([1, 2, null], { preferredFormat: 1 })
+    expect(arrBin.oid).toBe(OID.INT4_ARRAY)
+    expect(arrBin.format).toBe(1)
+    expect(reg.decodeBinary(OID.INT4_ARRAY, arrBin.value!)).toEqual([1, 2, null])
+
+    const arrText = reg.encodeParameter(['a', 'b'], { preferredFormat: 0 })
+    expect(arrText.oid).toBe(OID.TEXT_ARRAY)
+    expect(Buffer.from(arrText.value!).toString()).toBe('{a,b}')
+  })
+
+  it('keeps time, timetz, interval, money, bit, and varbit on text format instead of fake UTF-8 binary codecs', () => {
+    const reg = createTypeRegistry()
+    const scalarTextOnlyCases: ReadonlyArray<readonly [number, string]> = [
+      [OID.TIME, '12:34:56'],
+      [OID.TIMETZ, '12:34:56+03'],
+      [OID.INTERVAL, '1 day 02:03:04'],
+      [OID.MONEY, '$12.34'],
+      [OID.BIT, '1010'],
+      [OID.VARBIT, '10110'],
+    ]
+    for (const [oid, sample] of scalarTextOnlyCases) {
+      expect(reg.hasBinaryCodec(oid)).toBe(false)
+      expect(reg.decodeText(oid, sample)).toBe(sample)
+    }
+
+    const arrayTextOnlyCases: ReadonlyArray<readonly [number, string, string[]]> = [
+      [OID.TIME_ARRAY, '{12:34:56}', ['12:34:56']],
+      [OID.TIMETZ_ARRAY, '{12:34:56+03}', ['12:34:56+03']],
+      [OID.INTERVAL_ARRAY, '{"1 day"}', ['1 day']],
+      [OID.MONEY_ARRAY, '{$12.34}', ['$12.34']],
+      [OID.BIT_ARRAY, '{1010}', ['1010']],
+      [OID.VARBIT_ARRAY, '{10110}', ['10110']],
+    ]
+    for (const [oid, pgArray, expected] of arrayTextOnlyCases) {
+      expect(reg.hasBinaryCodec(oid)).toBe(false)
+      expect(reg.decodeText(oid, pgArray)).toEqual(expected)
+    }
+  })
+
+  it('encodes booleans as true/false in text mode and falls back on non-int binary bounds', () => {
+    const reg = createTypeRegistry()
+    const bTrue = reg.encodeParameter(true, { preferredFormat: 0 })
+    const bFalse = reg.encodeParameter(false, { preferredFormat: 0 })
+    expect(Buffer.from(bTrue.value!).toString()).toBe('true')
+    expect(Buffer.from(bFalse.value!).toString()).toBe('false')
+
+    const bInt = reg.encodeParameter(true, { preferredFormat: 1, paramTypeOid: OID.INT4 })
+    expect(bInt.format).toBe(0)
+    expect(Buffer.from(bInt.value!).toString()).toBe('true')
+
+    const fInt = reg.encodeParameter(1.5, { preferredFormat: 1, paramTypeOid: OID.INT4 })
+    expect(fInt.format).toBe(0)
+    expect(Buffer.from(fInt.value!).toString()).toBe('1.5')
+
+    expect(() => encodeInt4Binary(1.5)).toThrow(RangeError)
+    expect(() => reg.encodeParameter(Symbol('s'))).toThrow(TypeError)
+    expect(() => reg.encodeParameter(() => 1)).toThrow(TypeError)
+  })
+
+  it('preserves UTF-8 BOM, keeps local/UTC Date encoding consistent, and omits inferred Parse OIDs', () => {
+    const bomBytes = Buffer.from('\uFEFFhello', 'utf8')
+    expect(decodeUtf8Bytes(bomBytes)).toBe('\uFEFFhello')
+    expect(decodeTextBinary(bomBytes)).toBe('\uFEFFhello')
+
+    let utcFlag = false
+    const pg8Reg = createTypeRegistry({ preset: 'pg8', encodeDatesAsUtc: () => utcFlag })
+    const sample = new Date('2024-06-15T12:00:00.000Z')
+    const localEncoded = pg8Reg.encodeParameter(sample, {
+      preferredFormat: 0,
+      paramTypeOid: OID.TIMESTAMPTZ,
+    })
+    const localStr = Buffer.from(localEncoded.value!).toString()
+    expect(localStr.endsWith('Z')).toBe(false)
+    expect(new Date(localStr).getTime()).toBe(sample.getTime())
+
+    utcFlag = true
+    const utcEncoded = pg8Reg.encodeParameter(sample, { preferredFormat: 0 })
+    expect(Buffer.from(utcEncoded.value!).toString()).toBe('2024-06-15T12:00:00.000+00:00')
+
+    const bcDate = new Date(Date.UTC(0, 0, 1))
+    bcDate.setUTCFullYear(-43) // 44 BC
+    expect(formatDateText(bcDate, true)).toMatch(/^0044-01-01T00:00:00\.000\+00:00 BC$/)
+
+    expect(resolveParamOids(pg8Reg, [5, 'a'], 1)).toEqual([])
+    expect(resolveParamOids(pg8Reg, [5], 1, [23])).toEqual([23])
+  })
+})

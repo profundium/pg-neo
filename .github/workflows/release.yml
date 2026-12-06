@@ -1,0 +1,92 @@
+name: Release & Publish to npm
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+    inputs:
+      publish_only:
+        description: Skip release-please release creation and publish current HEAD versions to npm
+        type: boolean
+        default: false
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release-please:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      release_created: ${{ steps.release.outputs.release_created }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
+    steps:
+      - name: Run release-please
+        id: release
+        uses: googleapis/release-please-action@v4
+        with:
+          token: ${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+
+  publish:
+    needs: release-please
+    if: ${{ needs.release-please.outputs.release_created == 'true' || (github.event_name == 'workflow_dispatch' && inputs.publish_only == true) }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout release commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.release-please.outputs.tag_name || github.sha }}
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Ensure npm >= 11.5.1 for OIDC Trusted Publishing
+        run: npm install -g npm@latest
+
+      - name: Print runtime versions
+        run: |
+          node -v
+          npm -v
+          pnpm -v
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify lint, build, types, and tests
+        run: |
+          pnpm lint
+          pnpm build
+          pnpm typecheck
+          pnpm test
+
+      - name: Copy README and LICENSE into packages
+        run: |
+          cp README.md packages/pg-next/README.md
+          for dir in packages/*; do
+            cp LICENSE "$dir/LICENSE"
+          done
+
+      - name: Publish packages to npm (OIDC Trusted Publishing)
+        run: |
+          VERSION=$(node -p "require('./packages/pg-next/package.json').version")
+          if [[ "$VERSION" == *-* ]]; then
+            PRERELEASE_ID=$(echo "$VERSION" | sed -E 's/^[^-]+-([A-Za-z]+).*/\1/')
+            NPM_TAG="${PRERELEASE_ID:-next}"
+            pnpm -r publish --access public --no-git-checks --provenance --tag "$NPM_TAG"
+          else
+            pnpm -r publish --access public --no-git-checks --provenance
+          fi

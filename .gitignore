@@ -1,0 +1,11 @@
+node_modules/
+dist/
+coverage/
+.vitest/
+benchmarks/results/
+docs/.vitepress/cache/
+docs/.vitepress/dist/
+*.tsbuildinfo
+.DS_Store
+packages/pg-next/README.md
+packages/*/LICENSE

@@ -1,0 +1,270 @@
+:root {
+  --vp-font-family-base: "Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --vp-font-family-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --vp-c-bg: #f8fafc;
+  --vp-c-bg-alt: #f1f5f9;
+  --vp-c-bg-elv: #ffffff;
+  --vp-c-bg-soft: #eef4fa;
+
+  --vp-c-border: rgba(15, 23, 42, 0.11);
+  --vp-c-divider: rgba(15, 23, 42, 0.08);
+  --vp-c-gutter: rgba(15, 23, 42, 0.07);
+
+  --vp-c-text-1: #0f172a;
+  --vp-c-text-2: #475569;
+  --vp-c-text-3: #64748b;
+
+  --vp-c-brand-1: #0284c7;
+  --vp-c-brand-2: #0369a1;
+  --vp-c-brand-3: #0ea5e9;
+  --vp-c-brand-soft: rgba(2, 132, 199, 0.11);
+
+  --pgn-accent-2: #2563eb;
+  --pgn-emerald: #059669;
+  --pgn-surface-card: #ffffff;
+  --pgn-surface-code: #f1f5f9;
+  --pgn-table-head: #e8f0f8;
+  --pgn-hero-sub: #475569;
+  --pgn-glow-1: rgba(2, 132, 199, 0.12);
+  --pgn-glow-2: rgba(37, 99, 235, 0.09);
+
+  --vp-code-block-bg: #f1f5f9;
+  --vp-code-tab-bg: #e7eef6;
+  --vp-code-tab-active-text-color: #0f172a;
+  --vp-code-tab-active-bar-color: #0284c7;
+
+  --vp-nav-height: 60px;
+}
+
+html.dark {
+  --vp-c-bg: #070a0f;
+  --vp-c-bg-alt: #0b1018;
+  --vp-c-bg-elv: #0f1622;
+  --vp-c-bg-soft: #101826;
+
+  --vp-c-border: rgba(148, 179, 214, 0.14);
+  --vp-c-divider: rgba(148, 179, 214, 0.11);
+  --vp-c-gutter: rgba(148, 179, 214, 0.09);
+
+  --vp-c-text-1: #edf2f9;
+  --vp-c-text-2: #94a3b8;
+  --vp-c-text-3: #64748b;
+
+  --vp-c-brand-1: #38bdf8;
+  --vp-c-brand-2: #7dd3fc;
+  --vp-c-brand-3: #0284c7;
+  --vp-c-brand-soft: rgba(56, 189, 248, 0.12);
+
+  --pgn-accent-2: #3b82f6;
+  --pgn-emerald: #34d399;
+  --pgn-surface-card: #0b1018;
+  --pgn-surface-code: #0b1018;
+  --pgn-table-head: #111b2b;
+  --pgn-hero-sub: #8da2bd;
+  --pgn-glow-1: rgba(56, 189, 248, 0.14);
+  --pgn-glow-2: rgba(59, 130, 246, 0.12);
+
+  --vp-code-block-bg: #0b1018;
+  --vp-code-tab-bg: #0f1724;
+  --vp-code-tab-active-text-color: #edf2f9;
+  --vp-code-tab-active-bar-color: #38bdf8;
+}
+
+/* Browser surfaces */
+::selection {
+  background-color: rgba(56, 189, 248, 0.25);
+  color: var(--vp-c-text-1);
+}
+
+*:focus-visible {
+  outline: 2px solid var(--vp-c-brand-1);
+  outline-offset: 2px;
+}
+
+html {
+  scroll-behavior: smooth;
+  scrollbar-color: rgba(148, 163, 184, 0.28) transparent;
+}
+
+/* Navbar polish matching napi.rs */
+html body .VPNavBar {
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border-bottom: 1px solid var(--vp-c-divider);
+  background-color: color-mix(in srgb, var(--vp-c-bg) 82%, transparent);
+}
+
+html body .VPNavBar.has-sidebar .content {
+  border-bottom-color: transparent;
+}
+
+.VPNavBarTitle .title {
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  font-size: 15px;
+}
+
+html body .DocSearch-Button {
+  background-color: var(--vp-c-bg-soft);
+  border: 1px solid var(--vp-c-border);
+  border-radius: 8px;
+  height: 34px;
+  padding: 0 10px;
+}
+
+html body .DocSearch-Button:hover {
+  border-color: var(--vp-c-brand-1);
+}
+
+/* Sidebar polish */
+html body .VPSidebar {
+  background-color: var(--vp-c-bg);
+  border-right: 1px solid var(--vp-c-divider);
+}
+
+.VPSidebarItem.level-0 .text {
+  font-weight: 600;
+  font-size: 13.5px;
+  color: var(--vp-c-text-1);
+}
+
+.VPSidebarItem.level-1 .link {
+  padding: 4px 0;
+}
+
+.VPSidebarItem.level-1 .text {
+  font-size: 13.5px;
+}
+
+html body .VPSidebarItem.is-active > .item > .link > .text {
+  color: var(--vp-c-brand-1);
+  font-weight: 500;
+}
+
+/* Docs reading column */
+.vp-doc {
+  font-size: 15.5px;
+  line-height: 1.72;
+}
+
+.vp-doc h1 {
+  font-size: 2rem;
+  font-weight: 600;
+  letter-spacing: -0.03em;
+  line-height: 1.2;
+  margin-top: 8px;
+  margin-bottom: 16px;
+}
+
+.vp-doc h2 {
+  font-size: 1.375rem;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  border-top: 1px solid var(--vp-c-divider);
+  padding-top: 24px;
+  margin-top: 40px;
+  margin-bottom: 14px;
+}
+
+.vp-doc h3 {
+  font-size: 1.1rem;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  margin-top: 28px;
+  margin-bottom: 10px;
+}
+
+.vp-doc a {
+  text-underline-offset: 3px;
+  text-decoration-thickness: 1px;
+}
+
+.vp-doc :not(pre) > code {
+  font-size: 0.86em;
+  padding: 2px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--vp-c-border);
+  background-color: var(--vp-c-bg-soft);
+}
+
+html body .vp-doc div[class*="language-"],
+html body .vp-block {
+  border: 1px solid var(--vp-c-border);
+  border-radius: 10px;
+}
+
+.vp-code-group .tabs {
+  border: 1px solid var(--vp-c-border);
+  border-bottom: none;
+  border-top-left-radius: 10px;
+  border-top-right-radius: 10px;
+  background-color: var(--vp-c-bg-soft);
+}
+
+html body .vp-code-group div[class*="language-"] {
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
+}
+
+.vp-doc table {
+  display: table;
+  width: 100%;
+  border-collapse: collapse;
+  border: 1px solid var(--vp-c-border);
+  border-radius: 8px;
+  overflow: hidden;
+  font-variant-numeric: tabular-nums;
+}
+
+html body .vp-doc th {
+  background-color: var(--pgn-table-head);
+  color: var(--vp-c-text-1);
+  font-weight: 600;
+  font-size: 13px;
+  text-align: left;
+  border-bottom: 1px solid var(--vp-c-border);
+}
+
+html body .vp-doc td,
+html body .vp-doc th {
+  border-color: var(--vp-c-divider);
+  padding: 10px 14px;
+  font-size: 14px;
+}
+
+.vp-doc tr:nth-child(2n) {
+  background-color: transparent;
+}
+
+/* Prev / Next links matching napi.rs */
+html body .VPDocFooter .pager-link {
+  border: 1px solid var(--vp-c-border);
+  border-radius: 10px;
+  background-color: var(--pgn-surface-card);
+  transition:
+    border-color 150ms ease,
+    background-color 150ms ease;
+}
+
+html body .VPDocFooter .pager-link:hover {
+  border-color: var(--vp-c-brand-1);
+}
+
+/* Custom block callouts — full border, no left-bar accent stripe */
+.vp-doc .custom-block {
+  border: 1px solid var(--vp-c-border);
+  border-radius: 10px;
+  background-color: var(--vp-c-bg-soft);
+  padding: 14px 18px;
+}
+
+.vp-doc .custom-block.tip {
+  border-color: rgba(56, 189, 248, 0.3);
+  background-color: rgba(56, 189, 248, 0.06);
+}
+
+.vp-doc .custom-block.warning {
+  border-color: rgba(245, 158, 11, 0.32);
+  background-color: rgba(245, 158, 11, 0.07);
+}

@@ -1,0 +1,40 @@
+{
+  "name": "pg-neo-monorepo",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "homepage": "https://profundium.github.io/pg-neo/",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/profundium/pg-neo.git"
+  },
+  "bugs": {
+    "url": "https://github.com/profundium/pg-neo/issues"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=20.19.0"
+  },
+  "packageManager": "pnpm@9.12.1",
+  "scripts": {
+    "build": "pnpm -r --workspace-concurrency=4 build",
+    "typecheck": "pnpm -r typecheck",
+    "test": "vitest run",
+    "test:coverage": "vitest run --coverage",
+    "lint": "biome check .",
+    "format": "biome format --write .",
+    "docs:dev": "pnpm --dir docs dev",
+    "docs:build": "pnpm --dir docs build",
+    "docs:preview": "pnpm --dir docs preview",
+    "release:prepare": "cp README.md packages/pg-next/README.md && for d in packages/*; do cp LICENSE \"$d/LICENSE\"; done",
+    "release:dry-run": "pnpm release:prepare && pnpm build && pnpm -r publish --dry-run --no-git-checks"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.10",
+    "@types/node": "^26.6.11",
+    "@vitest/coverage-v8": "^5.1.2",
+    "tsdown": "^0.23.8",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  }
+}

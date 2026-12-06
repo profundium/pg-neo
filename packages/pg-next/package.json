@@ -1,0 +1,128 @@
+{
+  "name": "pg-neo",
+  "version": "0.1.0",
+  "description": "TypeScript PostgreSQL driver with binary protocol, auto-prepare LRU, pipelining, AbortSignal, and pg v8 compatibility",
+  "license": "MIT",
+  "keywords": [
+    "postgresql",
+    "postgres",
+    "pg",
+    "sql",
+    "database",
+    "driver",
+    "pg-neo",
+    "typescript",
+    "pool"
+  ],
+  "engines": {
+    "node": ">=20.19.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/profundium/pg-neo.git",
+    "directory": "packages/pg-next"
+  },
+  "homepage": "https://profundium.github.io/pg-neo/",
+  "bugs": {
+    "url": "https://github.com/profundium/pg-neo/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "type": "module",
+  "sideEffects": false,
+  "dependencies": {
+    "@pg-neo/connection-string": "workspace:*",
+    "@pg-neo/protocol": "workspace:*",
+    "@pg-neo/types": "workspace:*"
+  },
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/index.d.mts",
+        "default": "./dist/index.mjs"
+      },
+      "require": {
+        "types": "./dist/index.d.cts",
+        "default": "./dist/index.cjs"
+      }
+    },
+    "./pool": {
+      "import": {
+        "types": "./dist/pool.d.mts",
+        "default": "./dist/pool.mjs"
+      },
+      "require": {
+        "types": "./dist/pool.d.cts",
+        "default": "./dist/pool.cjs"
+      }
+    },
+    "./cursor": {
+      "import": {
+        "types": "./dist/cursor.d.mts",
+        "default": "./dist/cursor.mjs"
+      },
+      "require": {
+        "types": "./dist/cursor.d.cts",
+        "default": "./dist/cursor.cjs"
+      }
+    },
+    "./stream": {
+      "import": {
+        "types": "./dist/stream.d.mts",
+        "default": "./dist/stream.mjs"
+      },
+      "require": {
+        "types": "./dist/stream.d.cts",
+        "default": "./dist/stream.cjs"
+      }
+    },
+    "./errors": {
+      "import": {
+        "types": "./dist/errors.d.mts",
+        "default": "./dist/errors.mjs"
+      },
+      "require": {
+        "types": "./dist/errors.d.cts",
+        "default": "./dist/errors.cjs"
+      }
+    },
+    "./protocol": {
+      "import": {
+        "types": "./dist/protocol.d.mts",
+        "default": "./dist/protocol.mjs"
+      },
+      "require": {
+        "types": "./dist/protocol.d.cts",
+        "default": "./dist/protocol.cjs"
+      }
+    },
+    "./types": {
+      "import": {
+        "types": "./dist/types.d.mts",
+        "default": "./dist/types.mjs"
+      },
+      "require": {
+        "types": "./dist/types.d.cts",
+        "default": "./dist/types.cjs"
+      }
+    },
+    "./connection-string": {
+      "import": {
+        "types": "./dist/connection-string.d.mts",
+        "default": "./dist/connection-string.mjs"
+      },
+      "require": {
+        "types": "./dist/connection-string.d.cts",
+        "default": "./dist/connection-string.cjs"
+      }
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsdown",
+    "typecheck": "tsc --noEmit"
+  }
+}

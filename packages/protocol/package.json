@@ -1,0 +1,49 @@
+{
+  "name": "@pg-neo/protocol",
+  "version": "0.1.0",
+  "description": "PostgreSQL wire protocol v3.0/v3.2 framing reader and encoder",
+  "license": "MIT",
+  "keywords": [
+    "postgresql",
+    "postgres",
+    "wire-protocol",
+    "pg-neo",
+    "typescript"
+  ],
+  "engines": {
+    "node": ">=20.19.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/profundium/pg-neo.git",
+    "directory": "packages/protocol"
+  },
+  "homepage": "https://profundium.github.io/pg-neo/",
+  "bugs": {
+    "url": "https://github.com/profundium/pg-neo/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/index.d.mts",
+        "default": "./dist/index.mjs"
+      },
+      "require": {
+        "types": "./dist/index.d.cts",
+        "default": "./dist/index.cjs"
+      }
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsdown",
+    "typecheck": "tsc --noEmit"
+  }
+}
