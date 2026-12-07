@@ -91,7 +91,7 @@
     "dist"
   ],
   "scripts": {
-    "build": "tsdown",
+    "build": "tsdown --config-loader native",
     "typecheck": "tsc --noEmit"
   }
 }
