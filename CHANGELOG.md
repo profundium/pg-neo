@@ -1,0 +1,20 @@
+# Changelog
+
+## [0.1.1](https://github.com/profundium/pg-neo/compare/v0.1.0...v0.1.1) (2026-12-07)
+
+
+### Features
+
+* initial pg-neo release ([b275542](https://github.com/profundium/pg-neo/commit/b27554258925997673c62ed19754178fe9238bba))
+
+
+### Bug Fixes
+
+* **build:** use native tsdown config loader for Node 20 compatibility ([51887ba](https://github.com/profundium/pg-neo/commit/51887ba54c3d35b2fa0fb14b3e826bbd51909e6d))
+* **ci:** rename internal pg-next paths to pg-neo and fix CI/docs workflows ([b865e00](https://github.com/profundium/pg-neo/commit/b865e00e634692e728dff911492add24bac697bb))
+* **ci:** test on Node 22 and 24 LTS (tsdown/vitest require Node &gt;= 22) ([5c645b5](https://github.com/profundium/pg-neo/commit/5c645b5932730e31aab997db3b88cc4e0acf1d39))
+
+
+### Documentation
+
+* translate ARCHITECTURE.md to English and remove Cyrillic test literals ([#2](https://github.com/profundium/pg-neo/issues/2)) ([d2e14df](https://github.com/profundium/pg-neo/commit/d2e14dfc5e93f894d713dda4848dbc42d4b81382))
