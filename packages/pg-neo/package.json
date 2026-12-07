@@ -1,6 +1,6 @@
 {
   "name": "pg-neo",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "TypeScript PostgreSQL driver with binary protocol, auto-prepare LRU, pipelining, AbortSignal, and pg v8 compatibility",
   "license": "MIT",
   "keywords": [
