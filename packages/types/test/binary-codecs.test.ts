@@ -67,8 +67,8 @@ describe('binary-codecs', () => {
   })
 
   it('round-trips UTF-8 text, uuid, json, and jsonb', () => {
-    const textBytes = Buffer.from('привет postgres 🚀', 'utf8')
-    expect(decodeTextBinary(textBytes)).toBe('привет postgres 🚀')
+    const textBytes = Buffer.from('héllo postgres 🚀', 'utf8')
+    expect(decodeTextBinary(textBytes)).toBe('héllo postgres 🚀')
 
     const uuid = '550e8400-e29b-41d4-a716-446655440000'
     expect(decodeUuidBinary(encodeUuidBinary(uuid))).toBe(uuid)

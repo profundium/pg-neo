@@ -1152,7 +1152,7 @@ describe('Connection, auth, and protocol regressions', () => {
     await expect(
       pipeConn.pipeline([
         "SET client_encoding = 'LATIN1'",
-        { text: 'INSERT INTO t VALUES ($1)', values: ['é€Привет'] },
+        { text: 'INSERT INTO t VALUES ($1)', values: ['é€日本語'] },
       ])
     ).rejects.toSatisfy(
       (err: unknown) => err instanceof ProtocolError && err.code === 'UNSUPPORTED_ENCODING'
