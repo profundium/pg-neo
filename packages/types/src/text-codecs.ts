@@ -115,6 +115,88 @@ export function parseDateText(value: string, utc = false): Date | number {
   return buildJsDate(year, month, day, 0, 0, 0, 0, utc)
 }
 
+/** @internal Named codec entry so cell-decoders can match UTC text dates via FAST_TEXT. */
+export function decodeUtcDateText(value: string): Date | number {
+  return parseDateText(value, true)
+}
+
+/** @internal Named codec entry so cell-decoders can match local text dates via FAST_TEXT. */
+export function decodeLocalDateText(value: string): Date | number {
+  return parseDateText(value, false)
+}
+
+const ASCII_ZERO = 48 /* '0' */
+
+// Fixed-position ISO output from PostgreSQL. Uncommon spellings and early years
+// fall back to the general parser, including BC, date-only, and offset seconds.
+function twoDigits(value: string, start: number): number {
+  const high = value.charCodeAt(start) - ASCII_ZERO
+  const low = value.charCodeAt(start + 1) - ASCII_ZERO
+  return high >= 0 && high <= 9 && low >= 0 && low <= 9 ? high * 10 + low : -1
+}
+
+function parseIsoTimestamp(value: string, utc: boolean): Date | undefined {
+  const len = value.length
+  if (
+    len < 19 ||
+    len > 32 ||
+    value.charCodeAt(4) !== 45 /* '-' */ ||
+    value.charCodeAt(7) !== 45 /* '-' */ ||
+    (value.charCodeAt(10) !== 32 && value.charCodeAt(10) !== 84) /* ' ' or 'T' */ ||
+    value.charCodeAt(13) !== 58 /* ':' */ ||
+    value.charCodeAt(16) !== 58 /* ':' */
+  ) {
+    return undefined
+  }
+
+  const century = twoDigits(value, 0)
+  const yy = twoDigits(value, 2)
+  const month = twoDigits(value, 5)
+  const day = twoDigits(value, 8)
+  const hour = twoDigits(value, 11)
+  const minute = twoDigits(value, 14)
+  const second = twoDigits(value, 17)
+  if (century < 1 || (yy | month | day | hour | minute | second) < 0) return undefined
+
+  let end = 19
+  let ms = 0
+  if (end < len && value.charCodeAt(end) === 46 /* '.' */) {
+    const start = ++end
+    let scale = 100
+    while (end < len) {
+      const digit = value.charCodeAt(end) - ASCII_ZERO
+      if (digit < 0 || digit > 9) break
+      ms += digit * scale
+      scale = (scale / 10) | 0
+      end++
+    }
+    if (end === start) return undefined
+  }
+
+  const year = century * 100 + yy
+  if (end === len) {
+    return utc
+      ? new Date(Date.UTC(year, month - 1, day, hour, minute, second, ms))
+      : buildJsDate(year, month, day, hour, minute, second, ms, false)
+  }
+
+  const rem = len - end
+  let offset = 0
+  if (rem === 1 && value.charCodeAt(end) === 90 /* 'Z' */) {
+    offset = 0
+  } else if (rem === 3 || (rem === 6 && value.charCodeAt(end + 3) === 58) /* ':' */) {
+    const sign = value.charCodeAt(end)
+    if (sign !== 43 /* '+' */ && sign !== 45 /* '-' */) return undefined
+    const hours = twoDigits(value, end + 1)
+    const minutes = rem === 6 ? twoDigits(value, end + 4) : 0
+    if (hours < 0 || hours > 23 || minutes < 0 || minutes > 59) return undefined
+    offset = (hours * 60 + minutes) * 60_000 * (sign === 45 /* '-' */ ? -1 : 1)
+  } else {
+    return undefined
+  }
+  return new Date(Date.UTC(year, month - 1, day, hour, minute, second, ms) - offset)
+}
+
 /**
  * Parses PostgreSQL text-format `timestamp` / `timestamptz`.
  * When an explicit offset is present (`timestamptz`), always resolves to that exact UTC instant.
@@ -123,6 +205,9 @@ export function parseDateText(value: string, utc = false): Date | number {
 export function parseTimestampText(value: string, utc = false): Date | number {
   if (value === 'infinity') return Number.POSITIVE_INFINITY
   if (value === '-infinity') return Number.NEGATIVE_INFINITY
+
+  const iso = parseIsoTimestamp(value, utc)
+  if (iso !== undefined) return iso
 
   const match = TIMESTAMP_RE.exec(value)
   if (!match) {
@@ -148,6 +233,11 @@ export function parseTimestampText(value: string, utc = false): Date | number {
   }
 
   return buildJsDate(year, month, day, hour, minute, second, ms, utc)
+}
+
+/** `timestamptz` (and `timestamp` with `utcTimestamps`) text: always an exact UTC instant. */
+export function decodeUtcTimestampText(value: string): Date | number {
+  return parseTimestampText(value, true)
 }
 
 function pad2(n: number): string {

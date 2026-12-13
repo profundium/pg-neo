@@ -13,7 +13,8 @@ import type {
 } from './connection.js'
 import { QueryAbortedError } from './errors.js'
 import { PreparedStatementCache, type PreparedStatementEntry } from './prepared-cache.js'
-import { encodeQueryParams, materializeBorrowedRow, SQLSTATE } from './wire-helpers.js'
+import { RowDecoder } from './row-decoder.js'
+import { encodeQueryParams, SQLSTATE } from './wire-helpers.js'
 
 const DEFAULT_BATCH_SIZE = 100
 
@@ -58,9 +59,10 @@ export class Cursor<T = Record<string, unknown>> implements AsyncIterable<T>, As
   private _exhausted = false
   private _closed = false
   private _fields: readonly FieldDescription[] | undefined
+  private rowDecoder: RowDecoder | undefined
   private resultFormats: readonly WireFormat[] = [0]
   private stmtName = ''
-  private paramOids: number[] = []
+  private paramOids: readonly number[] = []
   private cacheKey: string | undefined
   private cachedHit = false
   private pendingEvictedStatementName: string | undefined
@@ -301,7 +303,7 @@ export class Cursor<T = Record<string, unknown>> implements AsyncIterable<T>, As
     if (cached !== undefined) {
       this.cachedHit = true
       this.stmtName = cached.name
-      this.paramOids = [...cached.paramTypes]
+      this.paramOids = cached.paramTypes
       this._fields = cached.fields
       this.resultFormats = cached.resultFormats
       this.phase = 'reading'
@@ -516,19 +518,17 @@ export class Cursor<T = Record<string, unknown>> implements AsyncIterable<T>, As
     if (fields === undefined || this.pendingError !== undefined) {
       return
     }
-    const registry = this.getRegistry(ctrl)
-    const rowMode = this.options.rowMode ?? 'object'
-
     try {
-      const materialized = materializeBorrowedRow(
-        row,
-        fields,
-        registry,
-        rowMode,
-        this.resultFormats,
-        true
-      )
-      this.currentRows.push(materialized as T)
+      if (this.rowDecoder?.fields !== fields) {
+        this.rowDecoder = new RowDecoder({
+          fields,
+          registry: this.getRegistry(ctrl),
+          rowMode: this.options.rowMode ?? 'object',
+          resultFormats: this.resultFormats,
+          clampToFields: true,
+        })
+      }
+      this.currentRows.push(this.rowDecoder.decode(row) as T)
     } catch (err) {
       this.pendingError ??= err instanceof Error ? err : new Error(String(err))
     }

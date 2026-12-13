@@ -139,6 +139,59 @@ describe('MessageEncoder', () => {
     ])
   })
 
+  it('frames multibyte strings across the short-string threshold, query, bind, unnamed Execute, and Sync', () => {
+    const encoder = new MessageEncoder({ slabSize: 64 })
+    for (const text of [
+      '',
+      'é',
+      '€'.repeat(1024),
+      '🎉'.repeat(512),
+      'x'.repeat(1025),
+      '€'.repeat(1025),
+    ]) {
+      const utf8 = Buffer.from(text, 'utf8')
+
+      const simpleQuery = encoder.query(text).flush()
+      expect(simpleQuery[0]).toBe(FrontendTag.Query)
+      expect(simpleQuery.readInt32BE(1)).toBe(simpleQuery.length - 1)
+      expect(simpleQuery.subarray(5, 5 + utf8.length)).toEqual(utf8)
+      expect(simpleQuery.length).toBe(5 + utf8.length + 1)
+
+      const parse = encoder.parse({ name: 's', query: text }).flush()
+      expect(parse.readInt32BE(1)).toBe(parse.length - 1)
+      // 'P' len "s\0" query\0 int16(0 types)
+      expect(parse.subarray(7, 7 + utf8.length)).toEqual(utf8)
+      expect(parse.length).toBe(7 + utf8.length + 1 + 2)
+
+      const bind = encoder
+        .bind({ statement: 's', paramFormats: [0, 1], values: [text, Buffer.from([1, 2])] })
+        .flush()
+      expect(bind.readInt32BE(1)).toBe(bind.length - 1)
+      // 'B' len "\0" "s\0" int16(2) int16(0) int16(1) int16(2) int32(len) value int32(2) 0x01 0x02 int16(0)
+      expect(bind.readInt32BE(16)).toBe(utf8.length)
+      expect(bind.subarray(20, 20 + utf8.length)).toEqual(utf8)
+      expect(bind.length).toBe(20 + utf8.length + 6 + 2)
+    }
+
+    expect([...encoder.execute().sync().flush()]).toEqual([
+      FrontendTag.Execute,
+      0,
+      0,
+      0,
+      9,
+      0,
+      0,
+      0,
+      0,
+      0,
+      FrontendTag.Sync,
+      0,
+      0,
+      0,
+      4,
+    ])
+  })
+
   it('keeps previously flushed slices immutable when slab rotates or grows and shrinks', () => {
     const encoder = new MessageEncoder({ slabSize: 64, maxRetainedSize: 128 })
 

@@ -1,5 +1,10 @@
+import { execFileSync } from 'node:child_process'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import net from 'node:net'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { Duplex, PassThrough } from 'node:stream'
+import tls from 'node:tls'
 import { afterEach, describe, expect, it } from 'vitest'
 import { resolveConnectionConfig } from '../src/config.js'
 import { ConnectionError, QueryAbortedError } from '../src/errors.js'
@@ -239,5 +244,105 @@ describe('dialEndpoint transport coverage', () => {
     const t = await dialEndpoint(cfg.endpoints[0]!, cfg)
     expect(t.encrypted).toBe(false)
     t.destroy()
+  })
+
+  it('verifies ALPN protocol=postgresql for direct TLS negotiation and rejects ALPN mismatches', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'pg-neo-alpn-'))
+    try {
+      const keyPath = join(dir, 'server.key')
+      const certPath = join(dir, 'server.crt')
+      execFileSync('openssl', [
+        'req',
+        '-x509',
+        '-newkey',
+        'ec',
+        '-pkeyopt',
+        'ec_paramgen_curve:prime256v1',
+        '-nodes',
+        '-keyout',
+        keyPath,
+        '-out',
+        certPath,
+        '-days',
+        '1',
+        '-subj',
+        '/CN=localhost',
+      ])
+      const key = readFileSync(keyPath)
+      const cert = readFileSync(certPath)
+
+      const startTlsServer = async (alpnProtocols?: string[]): Promise<number> => {
+        const srv = tls.createServer(
+          { key, cert, ...(alpnProtocols ? { ALPNProtocols: alpnProtocols } : {}) },
+          (sock) => {
+            sockets.add(sock)
+            sock.once('close', () => sockets.delete(sock))
+          }
+        )
+        servers.push(srv)
+        await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve))
+        const addr = srv.address()
+        if (!addr || typeof addr === 'string') throw new Error('Expected TLS port')
+        return addr.port
+      }
+
+      const goodPort = await startTlsServer(['postgresql'])
+      const okCfg = resolveConnectionConfig({
+        host: '127.0.0.1',
+        port: goodPort,
+        sslmode: 'require',
+        sslnegotiation: 'direct',
+        ssl: { rejectUnauthorized: false },
+      })
+      const okTransport = await dialEndpoint(okCfg.endpoints[0]!, okCfg)
+      expect(okTransport.encrypted).toBe(true)
+      okTransport.destroy()
+
+      // Generic TLS endpoint with no ALPN support completes TLS handshake with alpnProtocol=false;
+      // upgradeToTls must reject before sending PostgreSQL startup bytes.
+      const noAlpnPort = await startTlsServer(undefined)
+      const noAlpnCfg = resolveConnectionConfig({
+        host: '127.0.0.1',
+        port: noAlpnPort,
+        sslmode: 'require',
+        sslnegotiation: 'direct',
+        ssl: { rejectUnauthorized: false },
+      })
+      await expect(dialEndpoint(noAlpnCfg.endpoints[0]!, noAlpnCfg)).rejects.toSatisfy(
+        (err: unknown) =>
+          err instanceof ConnectionError && err.code === 'TLS_ERROR' && err.message.includes('ALPN')
+      )
+
+      const mismatchPort = await startTlsServer(['http/1.1'])
+      const mismatchCfg = resolveConnectionConfig({
+        host: '127.0.0.1',
+        port: mismatchPort,
+        sslmode: 'require',
+        sslnegotiation: 'direct',
+        ssl: { rejectUnauthorized: false },
+      })
+      await expect(dialEndpoint(mismatchCfg.endpoints[0]!, mismatchCfg)).rejects.toSatisfy(
+        (err: unknown) => err instanceof ConnectionError && err.code === 'TLS_ERROR'
+      )
+
+      // Mid-handshake clean TCP FIN must reject immediately rather than wait connectTimeoutMs
+      const finPort = await listenTcp((sock) => {
+        sock.once('data', () => sock.end())
+      })
+      const finCfg = resolveConnectionConfig({
+        host: '127.0.0.1',
+        port: finPort,
+        sslmode: 'require',
+        sslnegotiation: 'direct',
+        connectTimeoutMs: 5000,
+      })
+      await expect(dialEndpoint(finCfg.endpoints[0]!, finCfg)).rejects.toSatisfy(
+        (err: unknown) =>
+          err instanceof ConnectionError &&
+          (err.code === 'CONNECTION_CLOSED' || err.code === 'TLS_ERROR')
+      )
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })

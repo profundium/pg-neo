@@ -53,7 +53,9 @@ Auto-prepare trades an extra LRU lookup and `Close('S')` frame for avoiding repe
 
 ## Request pipelining
 
-Standard async `await conn.query(...)` calls serialize one round-trip after another. When executing independent statements on one connection or checked-out `PoolClient`, use `pipeline()` to write every query in a single contiguous TCP slab without waiting between responses (if `binaryMode: true` is active and statements are uncached, `pipeline()` first runs an `ensurePrepared()` `Parse`/`Describe`/`Sync` preflight before the coalesced batch write):
+Sequential `await conn.query(...)` calls serialize one network round-trip after another. Concurrent extended-mode `conn.query(...)` calls issued in parallel (for example via `Promise.all`) are automatically pipelined onto the wire without waiting for prior `ReadyForQuery` frames whenever the query has no `signal`, no positive timeout, and is not a `COPY` statement, with selective socket corking coalescing pipelined writes into fewer syscalls.
+
+For explicit multi-statement batches on one connection or checked-out `PoolClient`, use `pipeline()` to encode every request into a single contiguous `MessageEncoder` slab with per-batch `continueOnError` control and `ensurePrepared()` preflight when `binaryMode: true` is active and statements are uncached:
 
 ```ts
 const [orders, invoices, balance] = await conn.pipeline([

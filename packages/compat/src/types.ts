@@ -209,6 +209,23 @@ export function buildCompatTypeRegistry(
     return basePg8Registry
   }
 
+  // The registry reads overrides and global parsers live, so one per overrides object stays correct
+  // and keeps its decoder caches across queries instead of rebuilding every codec per query
+  const key = overrides ?? GLOBAL_PARSERS_KEY
+  let registry = compatRegistries.get(key)
+  if (registry === undefined) {
+    registry = createCompatTypeRegistry(overrides)
+    compatRegistries.set(key, registry)
+  }
+  return registry
+}
+
+const GLOBAL_PARSERS_KEY = {}
+const compatRegistries = new WeakMap<object, TypeRegistry>()
+
+function createCompatTypeRegistry(
+  overrides: CustomTypesConfig | TypeOverrides | undefined
+): TypeRegistry {
   const legacyParsers: LegacyTypeParsers = {
     getTypeParser(oid, format = 'text') {
       if (overrides instanceof TypeOverrides) {

@@ -146,7 +146,7 @@ export class CompatWireConnection extends EventEmitter {
         paramFormats[i] = preferredFormat === 1 ? 1 : 0
         encodedValues[i] = val
       } else {
-        const encoded = this.ctrl.typeRegistry.encodeParameter(val, { preferredFormat: 0 })
+        const encoded = this.ctrl.typeRegistry.encodeBindParam(val, 0, undefined)
         paramFormats[i] = encoded.format
         encodedValues[i] = encoded.value
       }

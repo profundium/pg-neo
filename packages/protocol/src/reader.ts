@@ -5,7 +5,6 @@ import {
   BorrowedDataRow,
   type FieldDescription,
   type NoticeMessageFields,
-  type TransactionStatus,
 } from './messages.js'
 
 const DEFAULT_MAX_MESSAGE_SIZE = 64 * 1024 * 1024 // 64 MiB
@@ -36,6 +35,17 @@ const ERROR_FIELD_BY_TAG: Readonly<Record<number, keyof DatabaseErrorFields>> = 
   [asciiCode('R')]: 'routine',
 }
 
+const MSG_PARSE_COMPLETE: BackendMessage = Object.freeze({ kind: 'ParseComplete' })
+const MSG_BIND_COMPLETE: BackendMessage = Object.freeze({ kind: 'BindComplete' })
+const MSG_CLOSE_COMPLETE: BackendMessage = Object.freeze({ kind: 'CloseComplete' })
+const MSG_NO_DATA: BackendMessage = Object.freeze({ kind: 'NoData' })
+const MSG_PORTAL_SUSPENDED: BackendMessage = Object.freeze({ kind: 'PortalSuspended' })
+const MSG_EMPTY_QUERY_RESPONSE: BackendMessage = Object.freeze({ kind: 'EmptyQueryResponse' })
+const MSG_COPY_DONE: BackendMessage = Object.freeze({ kind: 'CopyDone' })
+const MSG_READY_IDLE: BackendMessage = Object.freeze({ kind: 'ReadyForQuery', status: 'I' })
+const MSG_READY_TX: BackendMessage = Object.freeze({ kind: 'ReadyForQuery', status: 'T' })
+const MSG_READY_ERROR: BackendMessage = Object.freeze({ kind: 'ReadyForQuery', status: 'E' })
+
 export interface FrameReaderOptions {
   maxMessageSize?: number
   onMessage: (message: BackendMessage) => void
@@ -44,6 +54,70 @@ export interface FrameReaderOptions {
    * When omitted, DataRow messages are copied into owned Uint8Arrays and emitted via onMessage.
    */
   onDataRow?: (row: BorrowedDataRow) => void
+  /**
+   * Optional synchronous raw DataRow hook bypassing BorrowedDataRow allocation.
+   * The buffer slice is valid only for the duration of this synchronous callback.
+   */
+  onDataRowRaw?: (
+    buf: Buffer,
+    payloadOffset: number,
+    payloadByteLength: number,
+    fieldCount: number
+  ) => void
+  /**
+   * Whether `FrameReader` pre-validates DataRow column lengths before calling `onDataRowRaw`.
+   * Set `false` when the raw callback validates column bounds while decoding in a single pass.
+   * Defaults to `true`.
+   */
+  validateRawDataRow?: boolean
+}
+
+// biome-ignore format: one case per length reads as a table
+function shortAscii(b: Buffer, o: number, length: number): string {
+  switch (length) {
+    case 0: return ''
+    case 1: return String.fromCharCode(b[o]!)
+    case 2: return String.fromCharCode(b[o]!, b[o + 1]!)
+    case 3: return String.fromCharCode(b[o]!, b[o + 1]!, b[o + 2]!)
+    case 4: return String.fromCharCode(b[o]!, b[o + 1]!, b[o + 2]!, b[o + 3]!)
+    case 5: return String.fromCharCode(b[o]!, b[o + 1]!, b[o + 2]!, b[o + 3]!, b[o + 4]!)
+    case 6: return String.fromCharCode(b[o]!, b[o + 1]!, b[o + 2]!, b[o + 3]!, b[o + 4]!, b[o + 5]!)
+    case 7: return String.fromCharCode(b[o]!, b[o + 1]!, b[o + 2]!, b[o + 3]!, b[o + 4]!, b[o + 5]!, b[o + 6]!)
+    case 8: return String.fromCharCode(b[o]!, b[o + 1]!, b[o + 2]!, b[o + 3]!, b[o + 4]!, b[o + 5]!, b[o + 6]!, b[o + 7]!)
+    case 9: return String.fromCharCode(b[o]!, b[o + 1]!, b[o + 2]!, b[o + 3]!, b[o + 4]!, b[o + 5]!, b[o + 6]!, b[o + 7]!, b[o + 8]!)
+    case 10: return String.fromCharCode(b[o]!, b[o + 1]!, b[o + 2]!, b[o + 3]!, b[o + 4]!, b[o + 5]!, b[o + 6]!, b[o + 7]!, b[o + 8]!, b[o + 9]!)
+    case 11: return String.fromCharCode(b[o]!, b[o + 1]!, b[o + 2]!, b[o + 3]!, b[o + 4]!, b[o + 5]!, b[o + 6]!, b[o + 7]!, b[o + 8]!, b[o + 9]!, b[o + 10]!)
+    default: return String.fromCharCode(b[o]!, b[o + 1]!, b[o + 2]!, b[o + 3]!, b[o + 4]!, b[o + 5]!, b[o + 6]!, b[o + 7]!, b[o + 8]!, b[o + 9]!, b[o + 10]!, b[o + 11]!)
+  }
+}
+
+/** Validates DataRow column lengths and exact frame termination after the 2-byte fieldCount. */
+export function validateDataRowPayload(
+  buf: Buffer,
+  bodyStart: number,
+  bodyLen: number,
+  fieldCount: number,
+  tag: number = BackendTag.DataRow
+): void {
+  const msgEnd = bodyStart + bodyLen
+  let cursor = bodyStart + 2
+  for (let i = 0; i < fieldCount; i++) {
+    if (cursor + 4 > msgEnd) {
+      throw new ProtocolError('MALFORMED_DATA_ROW', 'Truncated DataRow column length', tag)
+    }
+    const colLen = buf.readInt32BE(cursor)
+    cursor += 4
+    if (colLen === -1) {
+      continue
+    }
+    if (colLen < -1 || cursor + colLen > msgEnd) {
+      throw new ProtocolError('MALFORMED_DATA_ROW', `Invalid DataRow column length ${colLen}`, tag)
+    }
+    cursor += colLen
+  }
+  if (cursor !== msgEnd) {
+    throw new ProtocolError('MALFORMED_DATA_ROW', 'Trailing bytes in DataRow frame', tag)
+  }
 }
 
 function toNodeBuffer(chunk: Uint8Array): Buffer {
@@ -61,17 +135,24 @@ export class FrameReader {
   private readonly maxMessageSize: number
   private readonly onMessage: (message: BackendMessage) => void
   private readonly onDataRow: ((row: BorrowedDataRow) => void) | undefined
+  private readonly onDataRowRaw:
+    | ((buf: Buffer, payloadOffset: number, payloadByteLength: number, fieldCount: number) => void)
+    | undefined
+  private readonly validateRawDataRow: boolean
 
   private chunks: Buffer[] = []
   private headIndex = 0
   private headOffset = 0
   private bufferedBytes = 0
+  private generation = 0
   private readonly headerScratch = Buffer.allocUnsafe(5)
 
   constructor(options: FrameReaderOptions) {
     this.maxMessageSize = options.maxMessageSize ?? DEFAULT_MAX_MESSAGE_SIZE
     this.onMessage = options.onMessage
     this.onDataRow = options.onDataRow
+    this.onDataRowRaw = options.onDataRowRaw
+    this.validateRawDataRow = options.validateRawDataRow ?? true
   }
 
   reset(): void {
@@ -79,14 +160,57 @@ export class FrameReader {
     this.headIndex = 0
     this.headOffset = 0
     this.bufferedBytes = 0
+    this.generation++
   }
 
   push(chunk: Uint8Array): void {
-    if (chunk.byteLength === 0) {
+    const chunkLen = chunk.byteLength
+    if (chunkLen === 0) {
       return
     }
-    this.chunks.push(toNodeBuffer(chunk))
-    this.bufferedBytes += chunk.byteLength
+    const buf = toNodeBuffer(chunk)
+
+    // Fast path: socket stream is frame-aligned with nothing buffered yet
+    if (this.bufferedBytes === 0) {
+      const gen = this.generation
+      let offset = 0
+      while (chunkLen - offset >= 5) {
+        const tag = buf[offset]!
+        const length = buf.readInt32BE(offset + 1)
+        if (length < 4) {
+          throw new ProtocolError(
+            'INVALID_MESSAGE_LENGTH',
+            `Invalid PostgreSQL message length ${length} (must be >= 4)`,
+            tag
+          )
+        }
+        if (length > this.maxMessageSize) {
+          throw new ProtocolError(
+            'MESSAGE_TOO_LARGE',
+            `PostgreSQL message length ${length} exceeds maxMessageSize (${this.maxMessageSize})`,
+            tag
+          )
+        }
+        const totalSize = 1 + length
+        if (chunkLen - offset < totalSize) {
+          break
+        }
+        this.parseFrame(tag, buf, offset + 5, length - 4)
+        offset += totalSize
+        if (this.generation !== gen) {
+          return
+        }
+      }
+      if (offset < chunkLen) {
+        const rem = buf.subarray(offset)
+        this.chunks.push(rem)
+        this.bufferedBytes = rem.length
+      }
+      return
+    }
+
+    this.chunks.push(buf)
+    this.bufferedBytes += chunkLen
 
     while (this.bufferedBytes >= 5) {
       const head = this.chunks[this.headIndex]!
@@ -223,22 +347,22 @@ export class FrameReader {
         this.parseReadyForQueryFrame(tag, buf, bodyStart, bodyLen)
         return
       case BackendTag.ParseComplete:
-        this.onMessage({ kind: 'ParseComplete' })
+        this.onMessage(MSG_PARSE_COMPLETE)
         return
       case BackendTag.BindComplete:
-        this.onMessage({ kind: 'BindComplete' })
+        this.onMessage(MSG_BIND_COMPLETE)
         return
       case BackendTag.CloseComplete:
-        this.onMessage({ kind: 'CloseComplete' })
+        this.onMessage(MSG_CLOSE_COMPLETE)
         return
       case BackendTag.NoData:
-        this.onMessage({ kind: 'NoData' })
+        this.onMessage(MSG_NO_DATA)
         return
       case BackendTag.PortalSuspended:
-        this.onMessage({ kind: 'PortalSuspended' })
+        this.onMessage(MSG_PORTAL_SUSPENDED)
         return
       case BackendTag.EmptyQueryResponse:
-        this.onMessage({ kind: 'EmptyQueryResponse' })
+        this.onMessage(MSG_EMPTY_QUERY_RESPONSE)
         return
       case BackendTag.ParameterStatus:
         this.parseParameterStatusFrame(tag, buf, bodyStart, bodyLen)
@@ -276,7 +400,7 @@ export class FrameReader {
         })
         return
       case BackendTag.CopyDone:
-        this.onMessage({ kind: 'CopyDone' })
+        this.onMessage(MSG_COPY_DONE)
         return
       default:
         throw new ProtocolError(
@@ -293,7 +417,31 @@ export class FrameReader {
     bodyStart: number,
     bodyLen: number
   ): void {
-    const [text] = this.readCString(buf, bodyStart, bodyStart + bodyLen, tag)
+    const msgEnd = bodyStart + bodyLen
+    // Most CommandComplete tags (e.g. 'SELECT 1', 'INSERT 0 1') are short NUL-terminated ASCII
+    if (bodyLen > 1 && bodyLen <= 25 && buf[msgEnd - 1] === 0) {
+      const strEnd = msgEnd - 1
+      let bits = 0
+      let hasEarlyNul = false
+      for (let i = bodyStart; i < strEnd; i++) {
+        const b = buf[i]!
+        if (b === 0) {
+          hasEarlyNul = true
+          break
+        }
+        bits |= b
+      }
+      if (!hasEarlyNul && bits <= 0x7f) {
+        const len = strEnd - bodyStart
+        const text =
+          len <= 12
+            ? shortAscii(buf, bodyStart, len)
+            : shortAscii(buf, bodyStart, 12) + shortAscii(buf, bodyStart + 12, len - 12)
+        this.onMessage({ kind: 'CommandComplete', text })
+        return
+      }
+    }
+    const [text] = this.readCString(buf, bodyStart, msgEnd, tag)
     this.onMessage({ kind: 'CommandComplete', text })
   }
 
@@ -334,7 +482,6 @@ export class FrameReader {
   }
 
   private parseDataRowFrame(tag: number, buf: Buffer, bodyStart: number, bodyLen: number): void {
-    const msgEnd = bodyStart + bodyLen
     if (bodyLen < 2) {
       throw new ProtocolError('MALFORMED_DATA_ROW', 'Truncated DataRow header', tag)
     }
@@ -346,29 +493,16 @@ export class FrameReader {
         tag
       )
     }
-    let cursor = bodyStart + 2
-    for (let i = 0; i < fieldCount; i++) {
-      if (cursor + 4 > msgEnd) {
-        throw new ProtocolError('MALFORMED_DATA_ROW', 'Truncated DataRow column length', tag)
-      }
-      const colLen = buf.readInt32BE(cursor)
-      cursor += 4
-      if (colLen === -1) {
-        continue
-      }
-      if (colLen < -1 || cursor + colLen > msgEnd) {
-        throw new ProtocolError(
-          'MALFORMED_DATA_ROW',
-          `Invalid DataRow column length ${colLen}`,
-          tag
-        )
-      }
-      cursor += colLen
+    if (!this.validateRawDataRow && this.onDataRowRaw !== undefined) {
+      this.onDataRowRaw(buf, bodyStart, bodyLen, fieldCount)
+      return
     }
-    if (cursor !== msgEnd) {
-      throw new ProtocolError('MALFORMED_DATA_ROW', 'Trailing bytes in DataRow frame', tag)
-    }
+    validateDataRowPayload(buf, bodyStart, bodyLen, fieldCount, tag)
 
+    if (this.onDataRowRaw !== undefined) {
+      this.onDataRowRaw(buf, bodyStart, bodyLen, fieldCount)
+      return
+    }
     const borrowed = new BorrowedDataRow(buf, bodyStart, bodyLen, fieldCount)
     if (this.onDataRow !== undefined) {
       this.onDataRow(borrowed)
@@ -424,15 +558,24 @@ export class FrameReader {
     if (bodyLen !== 1) {
       throw new ProtocolError('TRUNCATED_MESSAGE', 'Invalid ReadyForQuery length', tag)
     }
-    const status = String.fromCharCode(buf[bodyStart]!) as TransactionStatus
-    if (status !== 'I' && status !== 'T' && status !== 'E') {
-      throw new ProtocolError(
-        'UNKNOWN_MESSAGE_TYPE',
-        `Invalid ReadyForQuery status: ${status}`,
-        tag
-      )
+    const code = buf[bodyStart]!
+    if (code === 0x49 /* 'I' */) {
+      this.onMessage(MSG_READY_IDLE)
+      return
     }
-    this.onMessage({ kind: 'ReadyForQuery', status })
+    if (code === 0x54 /* 'T' */) {
+      this.onMessage(MSG_READY_TX)
+      return
+    }
+    if (code === 0x45 /* 'E' */) {
+      this.onMessage(MSG_READY_ERROR)
+      return
+    }
+    throw new ProtocolError(
+      'UNKNOWN_MESSAGE_TYPE',
+      `Invalid ReadyForQuery status: ${String.fromCharCode(code)}`,
+      tag
+    )
   }
 
   private parseBackendKeyDataFrame(
@@ -443,6 +586,13 @@ export class FrameReader {
   ): void {
     if (bodyLen < 8) {
       throw new ProtocolError('TRUNCATED_MESSAGE', 'Truncated BackendKeyData', tag)
+    }
+    if (bodyLen > 260) {
+      throw new ProtocolError(
+        'INVALID_MESSAGE_LENGTH',
+        `BackendKeyData length ${bodyLen} exceeds maximum 260 bytes`,
+        tag
+      )
     }
     const processId = buf.readInt32BE(bodyStart)
     const secretKey = Uint8Array.from(buf.subarray(bodyStart + 4, bodyStart + bodyLen))
@@ -462,6 +612,13 @@ export class FrameReader {
     // PostgreSQL encodes PG_PROTOCOL(major, minor) = (major << 16) | minor in this Int32 field
     const newestMinorVersion = buf.readInt32BE(bodyStart) & 0xffff
     const unrecognizedCount = buf.readInt32BE(bodyStart + 4)
+    if (unrecognizedCount < 0 || unrecognizedCount > bodyLen - 8) {
+      throw new ProtocolError(
+        'INVALID_MESSAGE_LENGTH',
+        `Invalid NegotiateProtocolVersion option count ${unrecognizedCount}`,
+        tag
+      )
+    }
     let pos = bodyStart + 8
     const unrecognizedOptions: string[] = new Array(unrecognizedCount)
     for (let i = 0; i < unrecognizedCount; i++) {

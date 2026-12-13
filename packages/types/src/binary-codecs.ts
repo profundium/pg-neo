@@ -1,8 +1,8 @@
 import { buildJsDate, formatCalendarDateParts } from './date-utils.js'
 
-const PG_EPOCH_MS_NUM = 946_684_800_000 // Date.UTC(2000, 0, 1)
+export const PG_EPOCH_MS_NUM = 946_684_800_000 // Date.UTC(2000, 0, 1)
 const PG_EPOCH_MS_BIG = 946_684_800_000n
-const MS_PER_DAY = 86_400_000
+export const MS_PER_DAY = 86_400_000
 
 const PG_DATE_PINF = 0x7fffffff
 const PG_DATE_NINF = -0x80000000
@@ -18,8 +18,17 @@ const NUMERIC_NAN = 0xc000
 const NUMERIC_PINF = 0xd000
 const NUMERIC_NINF = 0xf000
 
-const HEX = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'))
+export const HEX = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'))
 const utf8Decoder = new TextDecoder('utf-8', { ignoreBOM: true })
+
+function readInt32BE(bytes: Uint8Array, offset: number): number {
+  return (
+    (bytes[offset]! << 24) |
+    (bytes[offset + 1]! << 16) |
+    (bytes[offset + 2]! << 8) |
+    bytes[offset + 3]!
+  )
+}
 
 function assertByteLength(bytes: Uint8Array, expected: number, typeName: string): DataView {
   if (bytes.byteLength !== expected) {
@@ -45,7 +54,10 @@ export function encodeBoolBinary(value: boolean): Uint8Array {
 
 /** Decodes PostgreSQL binary `int2` (2 bytes BE). */
 export function decodeInt2Binary(bytes: Uint8Array): number {
-  return assertByteLength(bytes, 2, 'int2').getInt16(0, false)
+  if (bytes.byteLength !== 2) {
+    throw new RangeError(`Invalid binary int2 length: expected 2 bytes, got ${bytes.byteLength}`)
+  }
+  return ((bytes[0]! << 24) | (bytes[1]! << 16)) >> 16
 }
 
 /** Encodes 16-bit signed integer into PostgreSQL binary `int2`. */
@@ -60,7 +72,10 @@ export function encodeInt2Binary(value: number): Uint8Array {
 
 /** Decodes PostgreSQL binary `int4` (4 bytes BE). */
 export function decodeInt4Binary(bytes: Uint8Array): number {
-  return assertByteLength(bytes, 4, 'int4').getInt32(0, false)
+  if (bytes.byteLength !== 4) {
+    throw new RangeError(`Invalid binary int4 length: expected 4 bytes, got ${bytes.byteLength}`)
+  }
+  return readInt32BE(bytes, 0)
 }
 
 /** Encodes 32-bit signed integer into PostgreSQL binary `int4`. */
@@ -75,7 +90,10 @@ export function encodeInt4Binary(value: number): Uint8Array {
 
 /** Decodes PostgreSQL binary `oid` (4 bytes BE unsigned). */
 export function decodeOidBinary(bytes: Uint8Array): number {
-  return assertByteLength(bytes, 4, 'oid').getUint32(0, false)
+  if (bytes.byteLength !== 4) {
+    throw new RangeError(`Invalid binary oid length: expected 4 bytes, got ${bytes.byteLength}`)
+  }
+  return readInt32BE(bytes, 0) >>> 0
 }
 
 /** Encodes unsigned 32-bit integer into PostgreSQL binary `oid`. */
@@ -95,6 +113,14 @@ export function decodeInt8Binary(bytes: Uint8Array): bigint {
 
 /** Decodes PostgreSQL binary `int8` (8 bytes BE signed) to `string` (`pg8` compat). */
 export function decodeInt8StringBinary(bytes: Uint8Array): string {
+  if (bytes.byteLength !== 8) {
+    throw new RangeError(`Invalid binary int8 length: expected 8 bytes, got ${bytes.byteLength}`)
+  }
+  const hi = readInt32BE(bytes, 0)
+  // |value| < 2^53 is exact as a double, skipping BigInt for normal 64-bit IDs
+  if (hi >= -0x200000 && hi < 0x200000) {
+    return String(hi * 0x1_0000_0000 + (readInt32BE(bytes, 4) >>> 0))
+  }
   return decodeInt8Binary(bytes).toString()
 }
 
@@ -154,9 +180,18 @@ export function decodeJsonBinary(bytes: Uint8Array): unknown {
   return JSON.parse(utf8Decoder.decode(bytes))
 }
 
+/** Serializes a JS value to JSON text, rejecting values whose `toJSON()` yields `undefined`. */
+export function encodeJsonText(value: unknown): string {
+  const json = JSON.stringify(value)
+  if (json === undefined) {
+    throw new TypeError('Cannot encode value as JSON: JSON.stringify returned undefined')
+  }
+  return json
+}
+
 /** Encodes JS value into PostgreSQL binary `json` (UTF-8 JSON bytes). */
 export function encodeJsonBinary(value: unknown): Uint8Array {
-  return Buffer.from(JSON.stringify(value), 'utf8')
+  return Buffer.from(encodeJsonText(value), 'utf8')
 }
 
 /** Decodes PostgreSQL binary `jsonb` (`0x01` version byte + UTF-8 JSON bytes). */
@@ -181,7 +216,7 @@ export function prefixJsonbVersionByte(json: Uint8Array): Uint8Array {
 
 /** Encodes JS value into PostgreSQL binary `jsonb` (`0x01` version byte + UTF-8 JSON). */
 export function encodeJsonbBinary(value: unknown): Uint8Array {
-  return prefixJsonbVersionByte(Buffer.from(JSON.stringify(value), 'utf8'))
+  return prefixJsonbVersionByte(Buffer.from(encodeJsonText(value), 'utf8'))
 }
 
 /** Decodes PostgreSQL binary `uuid` (16 bytes) into canonical lowercase string. */
@@ -224,7 +259,10 @@ export function encodeUuidBinary(uuid: string): Uint8Array {
 
 /** Decodes PostgreSQL binary `date` (4-byte signed days since 2000-01-01). */
 export function decodeDateBinary(bytes: Uint8Array, utc = false): Date | number {
-  const days = assertByteLength(bytes, 4, 'date').getInt32(0, false)
+  if (bytes.byteLength !== 4) {
+    throw new RangeError(`Invalid binary date length: expected 4 bytes, got ${bytes.byteLength}`)
+  }
+  const days = readInt32BE(bytes, 0)
   if (days === PG_DATE_PINF) return Number.POSITIVE_INFINITY
   if (days === PG_DATE_NINF) return Number.NEGATIVE_INFINITY
 
@@ -233,6 +271,11 @@ export function decodeDateBinary(bytes: Uint8Array, utc = false): Date | number 
 
   const p = formatCalendarDateParts(utcDate, true)
   return buildJsDate(p.year, p.month, p.day, 0, 0, 0, 0, false)
+}
+
+/** Decodes binary `date` to a UTC `Date` (used when `utcTimestamps` is enabled). */
+export function decodeUtcDateBinary(bytes: Uint8Array): Date | number {
+  return decodeDateBinary(bytes, true)
 }
 
 /** Encodes JS `Date` into PostgreSQL binary `date` (4-byte signed days since 2000-01-01). */
@@ -255,16 +298,35 @@ export function encodeDateBinary(date: Date, utc = true): Uint8Array {
  * Handles negative pre-2000 microseconds and `+/-infinity`.
  */
 export function decodeTimestampBinary(bytes: Uint8Array, utc = false): Date | number {
-  const usec = assertByteLength(bytes, 8, 'timestamp').getBigInt64(0, false)
-  if (usec === PG_TS_PINF) return Number.POSITIVE_INFINITY
-  if (usec === PG_TS_NINF) return Number.NEGATIVE_INFINITY
-
-  const msOffset = usec >= 0n ? usec / 1000n : (usec - 999n) / 1000n
-  const utcDate = new Date(Number(PG_EPOCH_MS_BIG + msOffset))
+  if (bytes.byteLength !== 8) {
+    throw new RangeError(
+      `Invalid binary timestamp length: expected 8 bytes, got ${bytes.byteLength}`
+    )
+  }
+  const hi = readInt32BE(bytes, 0)
+  let epochMs: number
+  // Within ±2^53 µs (years ~1715..2285) the double path is exact; outside it and for ±infinity,
+  // use BigInt.
+  if (hi >= -0x200000 && hi < 0x200000) {
+    const usecNum = hi * 0x1_0000_0000 + (readInt32BE(bytes, 4) >>> 0)
+    epochMs = PG_EPOCH_MS_NUM + Math.floor(usecNum / 1000)
+  } else {
+    const usec = assertByteLength(bytes, 8, 'timestamp').getBigInt64(0, false)
+    if (usec === PG_TS_PINF) return Number.POSITIVE_INFINITY
+    if (usec === PG_TS_NINF) return Number.NEGATIVE_INFINITY
+    const msOffset = usec >= 0n ? usec / 1000n : (usec - 999n) / 1000n
+    epochMs = Number(PG_EPOCH_MS_BIG + msOffset)
+  }
+  const utcDate = new Date(epochMs)
   if (utc) return utcDate
 
   const p = formatCalendarDateParts(utcDate, true)
   return buildJsDate(p.year, p.month, p.day, p.hour, p.minute, p.second, p.millisecond, false)
+}
+
+/** Decodes binary `timestamptz` (and `timestamp` under UTC presets) to a UTC `Date`. */
+export function decodeUtcTimestampBinary(bytes: Uint8Array): Date | number {
+  return decodeTimestampBinary(bytes, true)
 }
 
 /** Encodes JS `Date` into PostgreSQL binary `timestamp` / `timestamptz` (int64 microseconds). */

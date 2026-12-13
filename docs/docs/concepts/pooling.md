@@ -40,6 +40,20 @@ await client.query('SET LOCAL lock_timeout = $1', ['2s'])
 
 Unbounded waiter queues let traffic spikes turn a slow database into Node.js out-of-memory failures as unresolved promises accumulate without limit; `maxWaitingClients: 1024` and `acquireTimeoutMs: 30_000` force overload to surface early as `PoolError('POOL_EXHAUSTED')` or `PoolError('ACQUIRE_TIMEOUT')`. Meanwhile, returning an uncommitted client without resetting `txStatus` silently inherits the previous request's open snapshot or `25P02` aborted-transaction state onto the next caller (`dirtyTransactionPolicy: 'destroy'` avoids even the `ROLLBACK` round-trip when strict isolation is preferred over slot reuse).
 
+### Opt-in query multiplexing (`multiplexQueries`)
+
+By default (`multiplexQueries: false`), every `pool.query()` acquires an exclusive connection slot so concurrent callers never interleave session state. Setting `multiplexQueries: true` enables shared-lane dispatch for high-concurrency `pool.query()` bursts once all `max` connections are active (as long as `queryTimeoutMs` is not `> 0`), routing eligible calls onto established busy connections up to `maxQueueDepth` in-flight operations per lane:
+
+```ts
+await using pool = new Pool({
+  connectionString: process.env.DATABASE_URL,
+  max: 10,
+  multiplexQueries: true,
+})
+```
+
+Multiplexing applies only to single-statement autocommit `SELECT`, `WITH`, `INSERT`, `UPDATE`, `DELETE`, `VALUES`, or `TABLE` queries without `name`, `prepare: false`, `signal`, or positive `timeoutMs`. `pool.connect()`, `pool.tx()`, `pool.pipeline()`, and ineligible queries always acquire an exclusive slot. Because multiplexed callers share underlying connections, keep `multiplexQueries: false` when `pool.query()` changes session settings, relies on temporary tables or advisory locks, or depends on `queryTimeoutMs`.
+
 <PoolWaitDiagram />
 
 ## Transactions and savepoints (`tx()`)

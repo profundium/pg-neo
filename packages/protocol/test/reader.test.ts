@@ -241,4 +241,141 @@ describe('FrameReader', () => {
       },
     ])
   })
+
+  it('delivers raw DataRow spans without BorrowedDataRow across split chunks and freezes status frames', () => {
+    const messages: BackendMessage[] = []
+    const rows: Array<{
+      payloadOffset: number
+      payloadByteLength: number
+      fieldCount: number
+      firstByte: number | null
+    }> = []
+    const reader = new FrameReader({
+      onMessage: (m) => messages.push(m),
+      onDataRowRaw: (buf, payloadOffset, payloadByteLength, fieldCount) => {
+        const colLen = buf.readInt32BE(payloadOffset + 2)
+        rows.push({
+          payloadOffset,
+          payloadByteLength,
+          fieldCount,
+          firstByte: colLen > 0 ? buf[payloadOffset + 6]! : null,
+        })
+      },
+    })
+
+    const wire = Buffer.concat([
+      buildDataRowFrame([Buffer.from([0x2a]), null]),
+      frame(BackendTag.ReadyForQuery, (p) => p.push(Buffer.from('T'))),
+      frame(BackendTag.ReadyForQuery, (p) => p.push(Buffer.from('E'))),
+      frame(BackendTag.ReadyForQuery, (p) => p.push(Buffer.from('I'))),
+    ])
+
+    // Split mid-DataRow so both zero-copy and spanning paths are exercised
+    reader.push(wire.subarray(0, 8))
+    reader.push(wire.subarray(8))
+
+    expect(rows).toEqual([
+      {
+        payloadOffset: 5,
+        payloadByteLength: 11,
+        fieldCount: 2,
+        firstByte: 0x2a,
+      },
+    ])
+    expect(messages).toEqual([
+      { kind: 'ReadyForQuery', status: 'T' },
+      { kind: 'ReadyForQuery', status: 'E' },
+      { kind: 'ReadyForQuery', status: 'I' },
+    ])
+    expect(Object.isFrozen(messages[0])).toBe(true)
+  })
+
+  it('handles contiguous multi-frame chunks with trailing partials and reset() inside callback', () => {
+    const messages: BackendMessage[] = []
+    const reader = new FrameReader({
+      onMessage: (m) => {
+        messages.push(m)
+        if (m.kind === 'ParseComplete') {
+          reader.reset()
+        }
+      },
+    })
+
+    const cmd24 = 'ABCDEFGHIJKLMNOPQRSTUVWX' // 24 ASCII bytes
+    const wire = Buffer.concat([
+      frame(BackendTag.CommandComplete, (p) => p.push(cstr(cmd24))),
+      frame(BackendTag.CommandComplete, (p) => p.push(cstr('héllo'))),
+      frame(BackendTag.CommandComplete, (p) => p.push(Buffer.from('A\0B\0', 'utf8'))),
+      frame(BackendTag.ReadyForQuery, (p) => p.push(Buffer.from('I'))),
+    ])
+
+    // Push all except final 2 bytes so trailing partial frame buffers after contiguous fast path
+    reader.push(wire.subarray(0, wire.length - 2))
+    expect(messages).toEqual([
+      { kind: 'CommandComplete', text: cmd24 },
+      { kind: 'CommandComplete', text: 'héllo' },
+      { kind: 'CommandComplete', text: 'A' },
+    ])
+    reader.push(wire.subarray(wire.length - 2))
+    expect(messages.at(-1)).toEqual({ kind: 'ReadyForQuery', status: 'I' })
+
+    // reset() mid-chunk halts parsing of trailing frames in that chunk
+    const stopped: BackendMessage[] = []
+    messages.length = 0
+    const haltReader = new FrameReader({
+      onMessage: (m) => {
+        stopped.push(m)
+        if (m.kind === 'ParseComplete') haltReader.reset()
+      },
+    })
+    haltReader.push(
+      Buffer.concat([
+        frame(BackendTag.ParseComplete, () => {}),
+        frame(BackendTag.ReadyForQuery, (p) => p.push(Buffer.from('I'))),
+      ])
+    )
+    expect(stopped).toEqual([{ kind: 'ParseComplete' }])
+  })
+
+  it('supports validateRawDataRow: false while still validating DataRow headers', () => {
+    const rawRows: number[] = []
+    const reader = new FrameReader({
+      onMessage: () => {},
+      validateRawDataRow: false,
+      onDataRowRaw: (_buf, _off, len) => rawRows.push(len),
+    })
+    reader.push(buildDataRowFrame([Buffer.from('ok')]))
+    expect(rawRows).toEqual([8])
+
+    expect(() => reader.push(frame(BackendTag.DataRow, (p) => p.push(Buffer.from([0]))))).toThrow(
+      ProtocolError
+    )
+    reader.reset()
+    expect(() => reader.push(frame(BackendTag.DataRow, (p) => p.push(i16(-1))))).toThrow(
+      ProtocolError
+    )
+  })
+
+  it('rejects oversized BackendKeyData and invalid NegotiateProtocolVersion option counts', () => {
+    const reader = new FrameReader({ onMessage: () => {} })
+
+    // 4-byte processId + 257-byte secret key exceeds 260-byte v3.2 upper bound
+    expect(() =>
+      reader.push(frame(BackendTag.BackendKeyData, (p) => p.push(i32(1), Buffer.alloc(257, 1))))
+    ).toThrow(ProtocolError)
+    reader.reset()
+
+    // Negative unrecognizedCount
+    expect(() =>
+      reader.push(frame(BackendTag.NegotiateProtocolVersion, (p) => p.push(i32(2), i32(-1))))
+    ).toThrow(ProtocolError)
+    reader.reset()
+
+    // unrecognizedCount larger than remaining body bytes
+    expect(() =>
+      reader.push(
+        frame(BackendTag.NegotiateProtocolVersion, (p) => p.push(i32(2), i32(5), cstr('a')))
+      )
+    ).toThrow(ProtocolError)
+  })
 })

@@ -57,6 +57,12 @@ describe('PreparedStatementCache', () => {
     expect(cache.deleteByName('missing')).toBe(false)
     expect(cache.size).toBe(1)
 
+    // Empty SQL produces a non-empty cache key so truthy/presence checks remain safe
+    expect(PreparedStatementCache.makeKey('', []).length).toBeGreaterThan(0)
+    expect(PreparedStatementCache.makeKey('', [])).not.toBe(
+      PreparedStatementCache.makeKey('', [], 'n')
+    )
+
     cache.clear()
     expect(cache.size).toBe(0)
   })

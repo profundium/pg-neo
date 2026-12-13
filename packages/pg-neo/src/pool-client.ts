@@ -42,11 +42,15 @@ export class PoolClient implements AsyncDisposable {
   }
 
   /** Executes a single query on the borrowed connection. */
-  async query<T = Record<string, unknown>>(
+  query<T = Record<string, unknown>>(
     textOrRequest: string | QueryRequest<T>,
     values?: ReadonlyArray<unknown>
   ): Promise<QueryResult<T>> {
-    this.assertNotReleased()
+    if (this._released) {
+      return Promise.reject(
+        new PoolError('CLIENT_RELEASED', 'PoolClient has already been released')
+      )
+    }
     return this.entry.conn.query(textOrRequest, values)
   }
 

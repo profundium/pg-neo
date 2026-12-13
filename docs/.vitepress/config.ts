@@ -89,6 +89,7 @@ export default defineConfig({
           { text: 'Querying & pipelining', link: '/docs/concepts/querying' },
           { text: 'Types & binary codecs', link: '/docs/concepts/types' },
           { text: 'Pooling & transactions', link: '/docs/concepts/pooling' },
+          { text: 'Performance & benchmarks', link: '/docs/concepts/performance' },
           { text: 'ClusterPool', link: '/docs/concepts/cluster-pool' },
           { text: 'Cursors & streaming', link: '/docs/concepts/cursors-and-streams' },
           { text: 'Cancellation & budgets', link: '/docs/concepts/cancellation-and-budgets' },

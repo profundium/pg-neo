@@ -1,0 +1,12 @@
+{
+  "name": "pg-neo-benchmarks",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "bench": "node run.mjs"
+  },
+  "dependencies": {
+    "pg": "^8.16.0",
+    "postgres": "^3.4.7"
+  }
+}

@@ -7,8 +7,14 @@ import {
   encodeUuidBinary,
 } from '../src/binary-codecs.js'
 import { OID } from '../src/oids.js'
-import { createTypeRegistry, resolveParamOids, wrapLegacyTypeParsers } from '../src/registry.js'
+import {
+  createTypeRegistry,
+  resolveParamOids,
+  TypeRegistry,
+  wrapLegacyTypeParsers,
+} from '../src/registry.js'
 import { formatDateText } from '../src/text-codecs.js'
+import type { EncodeContext, EncodedParameter } from '../src/types.js'
 
 describe('TypeRegistry presets and codecs', () => {
   it('pg8 preset matches pg v8 semantics (int8/numeric string, text default)', () => {
@@ -266,7 +272,123 @@ describe('TypeRegistry presets and codecs', () => {
     bcDate.setUTCFullYear(-43) // 44 BC
     expect(formatDateText(bcDate, true)).toMatch(/^0044-01-01T00:00:00\.000\+00:00 BC$/)
 
+    const resolvedOids = resolveParamOids(pg8Reg, [5, 'a'], 1)
+    expect(resolvedOids).toEqual([])
+    expect(Object.isFrozen(resolvedOids)).toBe(false)
+    resolvedOids.push(23)
     expect(resolveParamOids(pg8Reg, [5, 'a'], 1)).toEqual([])
     expect(resolveParamOids(pg8Reg, [5], 1, [23])).toEqual([23])
+  })
+
+  it('preserves TypeRegistry subclass encodeParameter method and field overrides on bind path', () => {
+    class CustomEncodeRegistry extends TypeRegistry {
+      override encodeParameter(value: unknown, ctx: Partial<EncodeContext> = {}): EncodedParameter {
+        if (value === 'magic') {
+          return { oid: OID.TEXT, format: 0, value: Buffer.from('OVERRIDE', 'utf8') }
+        }
+        return super.encodeParameter(value, ctx)
+      }
+    }
+    const reg = new CustomEncodeRegistry(new Map())
+    expect(reg.encodeBindParam('magic', 0, undefined).value).toEqual(
+      Buffer.from('OVERRIDE', 'utf8')
+    )
+    expect(Buffer.from(reg.encodeBindParam('plain', 0, undefined).value!).toString()).toBe('plain')
+
+    class FieldEncodeRegistry extends TypeRegistry {
+      override encodeParameter = (): EncodedParameter => ({
+        oid: OID.TEXT,
+        format: 0 as const,
+        value: Buffer.from('FIELD_OVERRIDE', 'utf8'),
+      })
+    }
+    const fieldReg = new FieldEncodeRegistry(new Map())
+    expect(fieldReg.encodeBindParam('anything', 0, undefined).value).toEqual(
+      Buffer.from('FIELD_OVERRIDE', 'utf8')
+    )
+  })
+
+  it('preserves prototype methods on class-based TypeCodec instances', () => {
+    class TagCodec {
+      constructor(
+        readonly oid: number,
+        private readonly prefix: string
+      ) {}
+      decodeText(value: string): string {
+        return `${this.prefix}:${value}`
+      }
+    }
+    const codec = new TagCodec(999_001, 'tag')
+    const base = new TypeRegistry(new Map([[codec.oid, codec]]))
+    expect(base.decodeText(999_001, 'ok')).toBe('tag:ok')
+    expect(base.cellDecoder(999_001, 0)(Buffer.from('ok'), 0, 2)).toBe('tag:ok')
+
+    const extended = createTypeRegistry().withCodecs([new TagCodec(999_002, 'ext')])
+    expect(extended.cellDecoder(999_002, 0)(Buffer.from('ok'), 0, 2)).toBe('ext:ok')
+  })
+
+  it('rejects objects whose toJSON returns undefined instead of encoding SQL NULL', () => {
+    const reg = createTypeRegistry()
+    const bad = { toJSON: () => undefined }
+    expect(() => reg.encodeParameter(bad)).toThrow(TypeError)
+    expect(() => reg.encodeBindParam(bad, 0, undefined)).toThrow(TypeError)
+    expect(() => reg.encodeBindParam(bad, 1, OID.JSON)).toThrow(TypeError)
+    expect(() => reg.encodeBindParam(bad, 1, OID.JSONB)).toThrow(TypeError)
+  })
+
+  it('freezes stored codecs so getCodec callers cannot stale cached cell decoders', () => {
+    const reg = createTypeRegistry()
+    const textCodec = reg.getCodec(OID.TEXT)
+    expect(Object.isFrozen(textCodec)).toBe(true)
+    expect(() => {
+      ;(textCodec as { decodeText?: unknown }).decodeText = () => 'stale'
+    }).toThrow(TypeError)
+    expect(reg.cellDecoder(OID.TEXT, 0)(Buffer.from('ok'), 0, 2)).toBe('ok')
+  })
+
+  it('skips custom encoder lookup when none exist while honoring custom codec encoders', () => {
+    const defaultReg = createTypeRegistry()
+    expect(defaultReg.encodeBindParam(42, 0, OID.INT4)).toEqual({
+      oid: OID.INT4,
+      format: 0,
+      value: '42',
+    })
+
+    const encodedCustom = Buffer.from('custom:42')
+    const customReg = defaultReg.withCodecs([
+      {
+        oid: OID.INT4,
+        encode: (value) => ({
+          oid: OID.INT4,
+          format: 0,
+          value: Buffer.from(`custom:${String(value)}`),
+        }),
+      },
+    ])
+    expect(customReg.encodeBindParam(42, 0, OID.INT4)).toEqual({
+      oid: OID.INT4,
+      format: 0,
+      value: encodedCustom,
+    })
+  })
+
+  it('honors explicit undefined in withCodecs to remove inherited decoders and encoders', () => {
+    const clearedText = createTypeRegistry().withCodecs([{ oid: OID.INT4, decodeText: undefined }])
+    expect(clearedText.decodeText(OID.INT4, '42')).toBe('42')
+    expect(clearedText.cellDecoder(OID.INT4, 0)(Buffer.from('42'), 0, 2)).toBe('42')
+    expect(clearedText.decodeBinary(OID.INT4, Buffer.from([0, 0, 0, 42]))).toBe(42)
+
+    const withEncoder = createTypeRegistry().withCodecs([
+      {
+        oid: OID.INT4,
+        encode: (value) => ({ oid: OID.INT4, format: 0, value: Buffer.from(`x:${String(value)}`) }),
+      },
+    ])
+    const clearedEncoder = withEncoder.withCodecs([{ oid: OID.INT4, encode: undefined }])
+    expect(clearedEncoder.encodeBindParam(42, 0, OID.INT4)).toEqual({
+      oid: OID.INT4,
+      format: 0,
+      value: '42',
+    })
   })
 })

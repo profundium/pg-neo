@@ -8,6 +8,14 @@ const UNSUPPORTED_ENCODING_PATTERNS = {
   setConfig: /\bset_config\s*\(\s*(__S\d+__)\s*,\s*([^,)]+)/gi,
 } as const
 
+const MAY_CHANGE_ENCODING_RE =
+  /client_encoding|set_config|\bset(?:\s|\/\*[\s\S]*?\*\/|--[^\r\n]*[\r\n])+names\b/i
+
+/** Fast pre-check for SQL statements that may mutate `client_encoding`. */
+export function mayModifyClientEncoding(sql: string): boolean {
+  return MAY_CHANGE_ENCODING_RE.test(sql)
+}
+
 /** Returns true when a PostgreSQL `client_encoding` value selects UTF-8. */
 export function isSupportedClientEncoding(encoding: string): boolean {
   const norm = encoding.trim().toUpperCase()
@@ -16,9 +24,11 @@ export function isSupportedClientEncoding(encoding: string): boolean {
 
 /** Looks like a multi-statement SQL string (ignoring trailing whitespace/semicolon). */
 export function hasMultipleStatements(sql: string): boolean {
+  const semi = sql.indexOf(';')
+  if (semi === -1) return false
   const trimmed = sql.trim()
-  const semi = trimmed.indexOf(';')
-  return semi !== -1 && semi < trimmed.length - 1
+  const trimmedSemi = trimmed.indexOf(';')
+  return trimmedSemi !== -1 && trimmedSemi < trimmed.length - 1
 }
 
 function stripSqlCommentsAndLiterals(sql: string): { stripped: string; literals: string[] } {
@@ -32,7 +42,7 @@ function stripSqlCommentsAndLiterals(sql: string): { stripped: string; literals:
 
     if (ch === '-' && sql[i + 1] === '-') {
       i += 2
-      while (i < len && sql[i] !== '\n') i++
+      while (i < len && sql[i] !== '\n' && sql[i] !== '\r') i++
       stripped += ' '
       continue
     }
@@ -161,6 +171,9 @@ export function findUnsupportedClientEncodingInSql(
   sql: string,
   values?: readonly unknown[]
 ): string | undefined {
+  if (!MAY_CHANGE_ENCODING_RE.test(sql)) {
+    return undefined
+  }
   const { stripped, literals } = stripSqlCommentsAndLiterals(sql)
 
   for (const m of stripped.matchAll(UNSUPPORTED_ENCODING_PATTERNS.setClientEncoding)) {

@@ -2,7 +2,7 @@
 
 `node-postgres` (`pg` v8) remains reliable and widely supported, yet backward compatibility constrains it to global mutable `pg.types`, unbounded manual prepared statement names, text-only default decoding, and legacy `sslmode=require` aliases. `pg-neo` addresses those structural issues in a separate core while offering `@pg-neo/compat` as an incremental migration bridge.
 
-Note: architectural differences listed below describe wire and memory mechanisms verified in source rather than claimed synthetic TPS benchmarks; measure against your workload before switching hot paths.
+Note: architectural differences listed below describe wire and memory mechanisms verified in source. Local PostgreSQL benchmarks and the standalone harness live in [Performance & benchmarks](/docs/concepts/performance); measure against your workload before switching hot paths.
 
 ## Comparison with legacy `pg` v8
 
@@ -11,10 +11,10 @@ Note: architectural differences listed below describe wire and memory mechanisms
 | **Wire protocol versions**      | `3.0` only                                            | `3.0` and `3.2` (`negotiatedMinorVersion`)                                                                                                       |
 | **TLS negotiation (PG 17+)**    | Standard `SSLRequest` round-trip                      | Standard `SSLRequest` plus direct ALPN (`sslnegotiation: 'direct'`)                                                                              |
 | **SCRAM channel binding**       | `SCRAM-SHA-256`                                       | `SCRAM-SHA-256` + `SCRAM-SHA-256-PLUS` (`tls-server-end-point`)                                                                                  |
-| **Default wire format**         | Text only (unless third-party patches)                | Text by default (`'pg8'`), native binary mode (`binaryMode: true`) with `DataView` codecs                                                        |
+| **Default wire format**         | Text only (unless third-party patches)                | Text by default (`'pg8'`) with buffer-direct `CellDecoder`s, optional binary mode (`binaryMode: true`) with `DataView` codecs                    |
 | **Type parser configuration**   | Global mutable `pg.types` singleton                   | Immutable `TypeRegistry` per pool, connection, or query (`'pg8'` / `'modern'` presets)                                                           |
 | **Prepared statements**         | Manual `name` per query, unbounded on server          | Bounded auto-prepare LRU (`max: 256`), `Close('S')` eviction, `0A000` reset, PgBouncer `26000`/`42P05` fallback                                  |
-| **Query pipelining**            | Queued sequentially over single promise chain         | Coalesced `conn.pipeline()` & `pool.pipeline()` in a single `MessageEncoder` slab write                                                          |
+| **Query pipelining**            | Queued sequentially over single promise chain         | Implicit pipelining for concurrent extended queries, coalesced `conn.pipeline()` slabs, and opt-in `Pool` `multiplexQueries`                     |
 | **Cancellation & timeouts**     | `statement_timeout` only or manual cancel             | First-class `AbortSignal` + `queryTimeoutMs` + out-of-band `CancelRequest`                                                                       |
 | **Transactions & savepoints**   | Manual `BEGIN` / `COMMIT` / `ROLLBACK` boilerplate    | `tx()` helper with nested `savepoint()`, isolation options, and retry on `40001`/`40P01`                                                         |
 | **Pool wait queue & health**    | Array queue, minimal lifecycle controls               | O(1) doubly-linked `WaitQueue`, direct handoff, `min` warm pool, `maxLifetimeMs` jitter, dirty-tx guard, `testOnBorrow`, `healthCheckIntervalMs` |

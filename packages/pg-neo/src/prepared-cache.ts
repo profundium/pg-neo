@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto'
 import type { FieldDescription } from '@pg-neo/protocol'
 import type { WireFormat } from '@pg-neo/types'
+import type { RowDecoder } from './row-decoder.js'
 
 /** Cached server-side prepared statement metadata. */
 export interface PreparedStatementEntry {
@@ -11,6 +12,9 @@ export interface PreparedStatementEntry {
   fields: readonly FieldDescription[]
   resultFormats: readonly WireFormat[]
   pending?: boolean | undefined
+  zeroParamPayload?: Buffer | undefined
+  pipelinableSql?: boolean | undefined
+  rowDecoder?: RowDecoder | undefined
 }
 
 /**
@@ -22,6 +26,7 @@ export class PreparedStatementCache {
   private readonly entries = new Map<string, PreparedStatementEntry>()
   private readonly prefix = `_pgn_${randomBytes(4).toString('hex')}_`
   private counter = 0
+  private mostRecentKey: string | undefined
 
   constructor(max = 256) {
     this.max = Math.max(0, max)
@@ -39,16 +44,23 @@ export class PreparedStatementCache {
 
   /** Builds a canonical cache key from optional user statement name, SQL, and parameter OIDs. */
   static makeKey(sql: string, paramOids: readonly number[], explicitName?: string): string {
-    const oidKey = paramOids.length === 0 ? '' : paramOids.join(',')
-    return `${explicitName ?? ''}\u0000${sql}\u0000${oidKey}`
+    // Key the common unnamed, untyped query by its SQL string directly to reuse V8's cached string
+    // hash; non-empty SQL not starting with NUL never collides with NUL-prefixed composed keys.
+    if (!explicitName && paramOids.length === 0 && sql.length > 0 && sql.charCodeAt(0) !== 0) {
+      return sql
+    }
+    return `\u0000${explicitName ?? ''}\u0000${sql}\u0000${paramOids.join(',')}`
   }
 
   /** Looks up an entry and promotes it to most-recently-used. */
   get(key: string): PreparedStatementEntry | undefined {
     const entry = this.entries.get(key)
     if (entry === undefined) return undefined
-    this.entries.delete(key)
-    this.entries.set(key, entry)
+    if (key !== this.mostRecentKey) {
+      this.entries.delete(key)
+      this.entries.set(key, entry)
+      this.mostRecentKey = key
+    }
     return entry
   }
 
@@ -56,9 +68,7 @@ export class PreparedStatementCache {
   getByName(name: string): PreparedStatementEntry | undefined {
     for (const [key, entry] of this.entries) {
       if (entry.name === name) {
-        this.entries.delete(key)
-        this.entries.set(key, entry)
-        return entry
+        return this.get(key)
       }
     }
     return undefined
@@ -71,6 +81,7 @@ export class PreparedStatementCache {
     if (this.entries.has(entry.key)) {
       this.entries.delete(entry.key)
       this.entries.set(entry.key, entry)
+      this.mostRecentKey = entry.key
       return undefined
     }
 
@@ -84,11 +95,13 @@ export class PreparedStatementCache {
     }
 
     this.entries.set(entry.key, entry)
+    this.mostRecentKey = entry.key
     return evictedName
   }
 
   /** Deletes an entry by cache key. */
   delete(key: string): boolean {
+    if (this.mostRecentKey === key) this.mostRecentKey = undefined
     return this.entries.delete(key)
   }
 
@@ -96,7 +109,7 @@ export class PreparedStatementCache {
   deleteByName(name: string): boolean {
     for (const [key, entry] of this.entries) {
       if (entry.name === name) {
-        return this.entries.delete(key)
+        return this.delete(key)
       }
     }
     return false
@@ -105,5 +118,6 @@ export class PreparedStatementCache {
   /** Clears all cached entries. */
   clear(): void {
     this.entries.clear()
+    this.mostRecentKey = undefined
   }
 }
