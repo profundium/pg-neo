@@ -1,6 +1,6 @@
 {
   "name": "@pg-neo/connection-string",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "PostgreSQL connection string and multi-host URI parser",
   "license": "MIT",
   "keywords": [

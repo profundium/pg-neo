@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.2](https://github.com/profundium/pg-neo/compare/v0.1.1...v0.1.2) (2026-12-13)
+
+
+### Performance Improvements
+
+* protocol, decoder, and pooling speedups with PG 16-19 verification ([#4](https://github.com/profundium/pg-neo/issues/4)) ([641ae87](https://github.com/profundium/pg-neo/commit/641ae87574d3dc31c74a187e25e6936ee20c18ed))
+
 ## [0.1.1](https://github.com/profundium/pg-neo/compare/v0.1.0...v0.1.1) (2026-12-07)
 
 
