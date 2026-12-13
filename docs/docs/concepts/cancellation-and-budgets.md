@@ -25,7 +25,7 @@ try {
 ### How cancellation works at each phase
 
 1. **Pre-send (`outcome: 'not-sent'`, `safeToRetry: true`)**: If the signal is already aborted before the query writes to the socket (or while waiting in `Pool.connect()`'s `WaitQueue`), the request is rejected immediately with `QueryAbortedError` (`'QUERY_ABORTED'`) without consuming database work.
-2. **In-flight (`CancelRequest`)**: Once the query is executing on PostgreSQL, aborting the `AbortSignal` (or hitting `queryTimeoutMs`) opens a short-lived out-of-band connection carrying PostgreSQL's `CancelRequest(processId, secretKey)` packet to terminate the backend query immediately, and transitions the connection cleanly back or marks errors accurately.
+2. **In-flight (`CancelRequest`)**: Once the query is executing on PostgreSQL, aborting the `AbortSignal` (or hitting `queryTimeoutMs`) opens a short-lived out-of-band connection carrying PostgreSQL's `CancelRequest(processId, secretKey)` packet to terminate the backend query immediately, and transitions the connection cleanly back or marks errors accurately. Calling `conn.cancel()` manually while implicitly pipelined queries are in flight throws `ConnectionError` (`'CONNECTION_FAILED'`) so an unrelated query in the pipeline is not cancelled.
 
 ## Timeout hierarchy
 

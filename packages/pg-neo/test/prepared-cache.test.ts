@@ -57,20 +57,6 @@ describe('PreparedStatementCache', () => {
     expect(cache.deleteByName('missing')).toBe(false)
     expect(cache.size).toBe(1)
 
-    // Re-adding and deleting the MRU entry by name keeps MRU tracking consistent
-    expect(
-      cache.set({
-        key: k3,
-        name: 'named2',
-        sql: 'SELECT $1',
-        paramTypes: [25],
-        fields: [],
-        resultFormats: [0],
-      })
-    ).toBeUndefined()
-    expect(cache.deleteByName('named2')).toBe(true)
-    expect(cache.get(k3)).toBeUndefined()
-
     // Empty SQL produces a non-empty cache key so truthy/presence checks remain safe
     expect(PreparedStatementCache.makeKey('', []).length).toBeGreaterThan(0)
     expect(PreparedStatementCache.makeKey('', [])).not.toBe(

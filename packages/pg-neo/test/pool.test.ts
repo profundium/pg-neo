@@ -600,6 +600,61 @@ describe('Pool', () => {
     })
 
     it('HIGH-2: never shares unestablished lanes and bounds inflight per lane by maxQueueDepth', async () => {
+      // Part 1: Unestablished connecting/authenticating lane must not be shared
+      const targetServer = new FakePgServer()
+      servers.push(targetServer)
+      const targetPort = await targetServer.start()
+
+      let releaseHandshake!: () => void
+      const handshakeGate = new Promise<void>((resolve) => {
+        releaseHandshake = resolve
+      })
+      let accepted = 0
+      const proxySockets = new Set<net.Socket>()
+      const proxy = net.createServer((clientSock) => {
+        accepted++
+        proxySockets.add(clientSock)
+        clientSock.once('close', () => proxySockets.delete(clientSock))
+        const upstream = net.connect(targetPort, '127.0.0.1')
+        proxySockets.add(upstream)
+        upstream.once('close', () => proxySockets.delete(upstream))
+        clientSock.pipe(upstream)
+        void handshakeGate.then(() => {
+          if (!clientSock.destroyed && !upstream.destroyed) {
+            upstream.pipe(clientSock)
+          }
+        })
+        clientSock.on('error', () => upstream.destroy())
+        upstream.on('error', () => clientSock.destroy())
+      })
+      await new Promise<void>((resolve, reject) => {
+        proxy.once('error', reject)
+        proxy.listen(0, '127.0.0.1', () => resolve())
+      })
+      const proxyPort = (proxy.address() as net.AddressInfo).port
+
+      const handshakingPool = new Pool({
+        host: '127.0.0.1',
+        port: proxyPort,
+        sslmode: 'disable',
+        max: 1,
+        multiplexQueries: true,
+      })
+      try {
+        const firstConn = handshakingPool.query('SELECT first')
+        await vi.waitFor(() => expect(accepted).toBe(1))
+        const secondQueued = handshakingPool.query('SELECT second')
+        expect(handshakingPool.waitingCount).toBe(1)
+
+        releaseHandshake()
+        await expect(Promise.all([firstConn, secondQueued])).resolves.toHaveLength(2)
+      } finally {
+        await handshakingPool.end()
+        for (const s of proxySockets) s.destroy()
+        await new Promise<void>((resolve) => proxy.close(() => resolve()))
+      }
+
+      // Part 2: Established busy lane bounds inflight queries per lane by maxQueueDepth
       const { pool, first, release } = await startBusyPool({
         multiplexQueries: true,
         maxQueueDepth: 2,

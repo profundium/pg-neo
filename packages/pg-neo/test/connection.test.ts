@@ -457,7 +457,7 @@ describe('Connection (integration with FakePgServer)', () => {
     expect(after.rows).toEqual([{ sql: 'SELECT 4' }])
   })
 
-  it('enforces maxRows, maxResultBytes, and maxQueueDepth budgets while keeping connection healthy', async () => {
+  it('enforces maxRows and maxResultBytes budgets while keeping connection healthy', async () => {
     const { port } = await startServer({
       authMode: 'trust',
       onDescribe: (sql) => ({
@@ -478,14 +478,6 @@ describe('Connection (integration with FakePgServer)', () => {
             command: 'SELECT 1',
           }
         }
-        if (ctx.sql.includes('SLOW')) {
-          return {
-            delayMs: 80,
-            fields: [makeField('v', 23)],
-            rows: [['1']],
-            command: 'SELECT 1',
-          }
-        }
         return {
           fields: [makeField('v', 23)],
           rows: [['9']],
@@ -502,7 +494,6 @@ describe('Connection (integration with FakePgServer)', () => {
       sslmode: 'disable',
       maxRows: 2,
       maxResultBytes: 50,
-      maxQueueDepth: 2,
     })
 
     await expect(conn.query('SELECT MANY_ROWS')).rejects.toSatisfy(
@@ -512,16 +503,6 @@ describe('Connection (integration with FakePgServer)', () => {
       (err: unknown) =>
         err instanceof BudgetExceededError && err.code === 'MAX_RESULT_BYTES_EXCEEDED'
     )
-
-    const p1 = conn.query('SELECT SLOW 1')
-    const p2 = conn.query('SELECT SLOW 2')
-    const p3 = conn.query('SELECT SLOW 3')
-    const p4 = conn.query('SELECT FAST 4')
-    await expect(p4).rejects.toSatisfy(
-      (err: unknown) =>
-        err instanceof BudgetExceededError && err.code === 'MAX_QUEUE_DEPTH_EXCEEDED'
-    )
-    await Promise.all([p1, p2, p3])
 
     const healthy = await conn.query<{ v: number }>('SELECT OK')
     expect(healthy.rows).toEqual([{ v: 9 }])
@@ -851,27 +832,33 @@ describe('Connection implicit pipelining and protocol safety regressions', () =>
     const firstGate = new Promise<void>((resolve) => {
       releaseFirst = resolve
     })
+    let releaseTimeoutHold!: () => void
+    const timeoutHoldGate = new Promise<void>((resolve) => {
+      releaseTimeoutHold = resolve
+    })
     const executedSql: string[] = []
     const { connect } = await startHelperServer({
       onDescribe: () => ({ fields: [makeField('v', 23)] }),
       onQuery: async (ctx) => {
         executedSql.push(ctx.sql)
-        if (ctx.sql.includes('FIRST')) {
+        if (ctx.sql.includes('FIRST_ABORT')) {
           await firstGate
+        } else if (ctx.sql.includes('FIRST_TIMEOUT')) {
+          await timeoutHoldGate
         }
         return { fields: [makeField('v', 23)], rows: [['1']], command: 'SELECT 1' }
       },
     })
     const conn = await connect()
 
-    const p1 = conn.query('SELECT FIRST')
+    const p1 = conn.query('SELECT FIRST_ABORT')
     await vi.waitFor(() => {
-      expect(executedSql).toContain('SELECT FIRST')
+      expect(executedSql).toContain('SELECT FIRST_ABORT')
     })
 
     const ac = new AbortController()
     const p2 = conn.query({ text: 'SELECT ABORTED_BARRIER', signal: ac.signal })
-    const p3 = conn.query('SELECT AFTER_BARRIER')
+    const p3 = conn.query('SELECT AFTER_ABORT_BARRIER')
     ac.abort('stop')
 
     await expect(p2).rejects.toSatisfy(
@@ -880,8 +867,30 @@ describe('Connection implicit pipelining and protocol safety regressions', () =>
     releaseFirst()
     await expect(p1).resolves.toMatchObject({ rows: [{ v: 1 }] })
     await expect(p3).resolves.toMatchObject({ rows: [{ v: 1 }] })
-    expect(executedSql).not.toContain('SELECT ABORTED_BARRIER')
-    expect(executedSql).toEqual(['SELECT FIRST', 'SELECT AFTER_BARRIER'])
+    expect(executedSql).toEqual(['SELECT FIRST_ABORT', 'SELECT AFTER_ABORT_BARRIER'])
+
+    const t1 = conn.query('SELECT FIRST_TIMEOUT')
+    await vi.waitFor(() => {
+      expect(executedSql).toContain('SELECT FIRST_TIMEOUT')
+    })
+
+    const t2 = conn.query({ text: 'SELECT TIMEOUT_BARRIER', timeoutMs: 25 })
+    const t3 = conn.query('SELECT AFTER_TIMEOUT_BARRIER')
+    await expect(t2).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof QueryAbortedError &&
+        err.code === 'QUERY_TIMEOUT' &&
+        err.outcome === 'not-sent'
+    )
+    releaseTimeoutHold()
+    await expect(t1).resolves.toMatchObject({ rows: [{ v: 1 }] })
+    await expect(t3).resolves.toMatchObject({ rows: [{ v: 1 }] })
+    expect(executedSql).toEqual([
+      'SELECT FIRST_ABORT',
+      'SELECT AFTER_ABORT_BARRIER',
+      'SELECT FIRST_TIMEOUT',
+      'SELECT AFTER_TIMEOUT_BARRIER',
+    ])
   })
 
   it('enforces maxQueueDepth across inflight and queued pipelined queries', async () => {
@@ -1299,6 +1308,7 @@ describe('Connection implicit pipelining and protocol safety regressions', () =>
     for (const copySql of [
       '/* trace */ COPY items FROM STDIN',
       '-- leading note\n/* nested /* block */ */ COPY items FROM STDIN',
+      '-- trace\rCOPY items FROM STDIN',
     ]) {
       const seenTags: number[] = []
       let inCopy = false
@@ -1599,9 +1609,7 @@ describe('Connection implicit pipelining and protocol safety regressions', () =>
 
   it('retries uncached binary query returning 26000 at most once (two total executions)', async () => {
     let execCount = 0
-    let serverSocket: net.Socket | undefined
     const { port } = await startRawMockServer((sock, frames) => {
-      serverSocket = sock
       const tags = frames.map((f) => f.tag)
       if (tags.includes(FrontendTag.Execute)) {
         execCount++
@@ -1647,46 +1655,7 @@ describe('Connection implicit pipelining and protocol safety regressions', () =>
     await expect(conn.query({ text: 'SELECT bad()', binary: true })).rejects.toSatisfy(
       (err: unknown) => err instanceof DatabaseError && err.code === '26000'
     )
-    expect(serverSocket).toBeDefined()
     expect(execCount).toBe(2)
-  })
-
-  it('does not pipeline CR-terminated SQL line comments before COPY', async () => {
-    let secondStartedBeforeFirstReady = false
-    let firstReadySent = false
-    const { port } = await startRawMockServer((sock, frames) => {
-      const queries = frames.filter((f) => f.tag === FrontendTag.Parse)
-      if (!firstReadySent && queries.length > 1) {
-        secondStartedBeforeFirstReady = true
-      }
-      for (const f of frames) {
-        if (f.tag === FrontendTag.Sync) {
-          sock.write(
-            Buffer.concat([
-              makeEmptyPacket(BackendTag.ParseComplete),
-              makePacket(BackendTag.ParameterDescription, Buffer.alloc(2)),
-              makeEmptyPacket(BackendTag.NoData),
-              makeEmptyPacket(BackendTag.BindComplete),
-              makePacket(BackendTag.CommandComplete, Buffer.from('SELECT 1\0')),
-              makePacket(BackendTag.ReadyForQuery, Buffer.from('I')),
-            ])
-          )
-          firstReadySent = true
-        }
-      }
-    })
-
-    const conn = await Connection.connect({
-      host: '127.0.0.1',
-      port,
-      user: 'alice',
-      database: 'mydb',
-      sslmode: 'disable',
-    })
-    cleanups.push(() => conn.close().catch(() => {}))
-
-    await Promise.all([conn.query('-- trace\rCOPY t FROM STDIN'), conn.query('SELECT 42')])
-    expect(secondStartedBeforeFirstReady).toBe(false)
   })
 
   it('raises MALFORMED_DATA_ROW and marks connection broken when trailing column bytes are invalid after a cell decoder error', async () => {

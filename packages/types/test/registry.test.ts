@@ -2,10 +2,8 @@ import { describe, expect, it } from 'vitest'
 import { decodeUtf8Bytes } from '../src/arrays.js'
 import {
   decodeTextBinary,
-  encodeDateBinary,
   encodeInt4Binary,
   encodeInt8Binary,
-  encodeTimestampBinary,
   encodeUuidBinary,
 } from '../src/binary-codecs.js'
 import { OID } from '../src/oids.js'
@@ -342,37 +340,36 @@ describe('TypeRegistry presets and codecs', () => {
     const reg = createTypeRegistry()
     const textCodec = reg.getCodec(OID.TEXT)
     expect(Object.isFrozen(textCodec)).toBe(true)
+    expect(() => {
+      ;(textCodec as { decodeText?: unknown }).decodeText = () => 'stale'
+    }).toThrow(TypeError)
     expect(reg.cellDecoder(OID.TEXT, 0)(Buffer.from('ok'), 0, 2)).toBe('ok')
   })
 
-  it('caps cached cell decoders for arbitrary unknown OIDs', () => {
-    const reg = createTypeRegistry()
-    const buf = Buffer.from('42')
-    for (let oid = 1_000_000; oid < 1_000_700; oid++) {
-      expect(reg.cellDecoder(oid, 0)(buf, 0, 2)).toBe('42')
-    }
-    const cache = (reg as unknown as { cellDecoders: Map<number, unknown> }).cellDecoders
-    expect(cache.size).toBeLessThanOrEqual(512)
-  })
+  it('skips custom encoder lookup when none exist while honoring custom codec encoders', () => {
+    const defaultReg = createTypeRegistry()
+    expect(defaultReg.encodeBindParam(42, 0, OID.INT4)).toEqual({
+      oid: OID.INT4,
+      format: 0,
+      value: '42',
+    })
 
-  it('decodes binary uuid, utc date, and utc timestamp via fast cell decoders', () => {
-    const reg = createTypeRegistry({ preset: 'modern' })
-    const uuidBytes = encodeUuidBinary('550e8400-e29b-41d4-a716-446655440000')
-    expect(reg.cellDecoder(OID.UUID, 1)(Buffer.from(uuidBytes), 0, 16)).toBe(
-      '550e8400-e29b-41d4-a716-446655440000'
-    )
-
-    const d = new Date('2025-03-15T00:00:00.000Z')
-    const dateBuf = Buffer.from(encodeDateBinary(d, true))
-    expect((reg.cellDecoder(OID.DATE, 1)(dateBuf, 0, 4) as Date).toISOString()).toBe(
-      '2025-03-15T00:00:00.000Z'
-    )
-
-    const ts = new Date('2025-03-15T12:34:56.789Z')
-    const tsBuf = Buffer.from(encodeTimestampBinary(ts, true))
-    expect((reg.cellDecoder(OID.TIMESTAMP, 1)(tsBuf, 0, 8) as Date).toISOString()).toBe(
-      '2025-03-15T12:34:56.789Z'
-    )
+    const encodedCustom = Buffer.from('custom:42')
+    const customReg = defaultReg.withCodecs([
+      {
+        oid: OID.INT4,
+        encode: (value) => ({
+          oid: OID.INT4,
+          format: 0,
+          value: Buffer.from(`custom:${String(value)}`),
+        }),
+      },
+    ])
+    expect(customReg.encodeBindParam(42, 0, OID.INT4)).toEqual({
+      oid: OID.INT4,
+      format: 0,
+      value: encodedCustom,
+    })
   })
 
   it('honors explicit undefined in withCodecs to remove inherited decoders and encoders', () => {

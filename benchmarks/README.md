@@ -14,7 +14,7 @@ npm --prefix benchmarks install --no-package-lock
 Set standard PostgreSQL connection environment variables (`PGHOST`, `PGPORT`, `PGUSER`, `PGDATABASE`, and optionally `PGPASSWORD`) pointing at a disposable or dedicated database with permission to create and drop schemas. Each run creates a unique temporary schema (`neo_bench_<pid>_<timestamp>`) and drops it on exit without touching existing schemas or tables.
 
 ```bash
-node benchmarks/run.mjs
+node --disallow-code-generation-from-strings benchmarks/run.mjs
 ```
 
 ### Common options
@@ -29,7 +29,7 @@ node benchmarks/run.mjs
 - `--json`: print machine-readable environment metadata, per-round `samples`, and paired significance statistics
 - `--json-out /path/to/results.json`: write the full JSON report to disk while still printing markdown tables to stdout
 
-For `--drivers clean,...` runs against `pg` and/or `postgres`, the harness also prints a paired significance table comparing `clean` (and `clean-mux`) against each round's best external competitor (`max(pg, postgres)`), reporting median paired speedup, deterministic 95% bootstrap CI (`2,000` resamples), `wins/rounds`, and exact two-sided paired sign-test `p`-values.
+For `--drivers clean,...` runs against `pg` and/or `postgres`, the harness also prints a paired significance table comparing `clean` (and `clean-mux`) against each round's best external competitor (`max(pg, postgres)`), reporting the median of paired per-round speedup ratios (which can differ slightly from dividing overall driver medians), deterministic 95% bootstrap CI (`2,000` resamples), `wins/rounds`, and exact two-sided paired sign-test `p`-values.
 
 ## Workloads
 

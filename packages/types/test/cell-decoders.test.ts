@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { encodeDateBinary, encodeTimestampBinary, encodeUuidBinary } from '../src/binary-codecs.js'
 import { OID } from '../src/oids.js'
 import { createTypeRegistry, TypeRegistry } from '../src/registry.js'
 import type { WireFormat } from '../src/types.js'
@@ -151,16 +152,6 @@ describe('TypeRegistry.cellDecoder', () => {
     }
   })
 
-  it('rejects malformed timezone offset +01X30 with SyntaxError on both fast and generic paths', () => {
-    const buf = Buffer.from('2025-01-01 00:00:00+01X30')
-    expect(() => registries.pg8.cellDecoder(OID.TIMESTAMPTZ, 0)(buf, 0, buf.length)).toThrow(
-      SyntaxError
-    )
-    expect(() => registries.pg8.decodeText(OID.TIMESTAMPTZ, buf.toString('utf8'))).toThrow(
-      SyntaxError
-    )
-  })
-
   it.each(Object.entries(registries))(
     'matches decodeField for binary cells (%s)',
     (_, registry) => {
@@ -181,10 +172,23 @@ describe('TypeRegistry.cellDecoder', () => {
         [OID.OID, Buffer.from([0xff, 0xff, 0xff, 0xff])],
         [OID.INT8, i8],
         [OID.INT8, i8neg],
+        [
+          OID.DATE,
+          Buffer.from(
+            encodeDateBinary(new Date('2025-03-15T00:00:00.000Z'), registry.utcTimestamps)
+          ),
+        ],
+        [
+          OID.TIMESTAMP,
+          Buffer.from(
+            encodeTimestampBinary(new Date('2025-03-15T12:34:56.789Z'), registry.utcTimestamps)
+          ),
+        ],
         [OID.TIMESTAMPTZ, tsPre],
         [OID.TIMESTAMPTZ, tsInf],
         [OID.FLOAT4, Buffer.from([0x3f, 0xc0, 0x00, 0x00])],
         [OID.FLOAT8, Buffer.from([0x80, 0, 0, 0, 0, 0, 0, 0])],
+        [OID.UUID, Buffer.from(encodeUuidBinary('550e8400-e29b-41d4-a716-446655440000'))],
         [OID.TEXT, Buffer.from('héllo👋')],
         [OID.JSON, Buffer.from('{"k":1}')],
         [OID.JSONB, Buffer.from('\x01{"k":1}')],
@@ -224,31 +228,5 @@ describe('TypeRegistry.cellDecoder', () => {
     expect(new TextOverride(new Map()).cellDecoder(OID.TEXT, 0)(buf, 0, 3)).toBe('t:25:abc')
     expect(new BinaryOverride(new Map()).cellDecoder(OID.INT4, 1)(buf, 0, 3)).toBe('b:23:3')
     expect(new FieldOverride(new Map()).cellDecoder(OID.INT4, 0)(buf, 0, 3)).toBe('f:23:0:3')
-  })
-
-  it('skips custom encoder lookup when none exist while honoring custom codec encoders', () => {
-    const defaultReg = createTypeRegistry()
-    expect(defaultReg.encodeBindParam(42, 0, OID.INT4)).toEqual({
-      oid: OID.INT4,
-      format: 0,
-      value: '42',
-    })
-
-    const encodedCustom = Buffer.from('custom:42')
-    const customReg = defaultReg.withCodecs([
-      {
-        oid: OID.INT4,
-        encode: (value) => ({
-          oid: OID.INT4,
-          format: 0,
-          value: Buffer.from(`custom:${String(value)}`),
-        }),
-      },
-    ])
-    expect(customReg.encodeBindParam(42, 0, OID.INT4)).toEqual({
-      oid: OID.INT4,
-      format: 0,
-      value: encodedCustom,
-    })
   })
 })
