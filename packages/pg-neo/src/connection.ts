@@ -34,7 +34,6 @@ import { dialEndpoint, sendCancelRequest, type Transport } from './transport.js'
 import { attachCallerStack, encodeQueryParams, parseCommandTag, SQLSTATE } from './wire-helpers.js'
 
 const EMPTY_PARAM_VALUES: readonly unknown[] = []
-const CORK_FLUSH_BYTES = 1024
 const COPY_STATEMENT_RE = /^\s*copy\b/i
 const NOOP_RESOLVE = () => {}
 const NOOP_REJECT = () => {}
@@ -1593,6 +1592,12 @@ export class Connection implements AsyncDisposable {
       this.queue.length > 0 &&
       this.queue[0]!.pipelinable === true
     ) {
+      const sock = this.transport?.socket
+      if (sock !== undefined && !this.writeCorked && typeof sock.cork === 'function') {
+        sock.cork()
+        this.writeCorked = true
+        process.nextTick(this.flushCork)
+      }
       const next = this.queue.shift()!
       this.inflight.push(next)
       if (next.payload) {
@@ -1767,27 +1772,13 @@ export class Connection implements AsyncDisposable {
   }
 
   private writePacket(packet: Buffer): void {
-    const sock = this.transport?.socket
-    if (!sock) return
-    if (
-      packet.byteLength < CORK_FLUSH_BYTES &&
-      !this.writeCorked &&
-      typeof sock.cork === 'function'
-    ) {
-      sock.cork()
-      this.writeCorked = true
-      process.nextTick(this.flushCork)
-    }
-    const ok = sock.write(packet)
-    if (!ok) {
+    if (!this.transport) return
+    if (!this.transport.socket.write(packet)) {
       this.writeBlocked = true
       if (this.writeCorked) {
         this.writeCorked = false
-        sock.uncork?.()
+        this.transport.socket.uncork?.()
       }
-    } else if (packet.byteLength >= CORK_FLUSH_BYTES && this.writeCorked) {
-      this.writeCorked = false
-      sock.uncork?.()
     }
   }
 
