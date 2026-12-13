@@ -466,4 +466,240 @@ describe('Pool', () => {
     await pool.end()
     expect(Date.now() - endStart).toBeLessThan(500)
   })
+
+  describe('opt-in shared query lanes (multiplexQueries)', () => {
+    const field = {
+      name: 'v',
+      tableID: 0,
+      columnID: 1,
+      dataTypeID: 23,
+      dataTypeSize: 4,
+      dataTypeModifier: -1,
+      format: 0 as const,
+    }
+
+    async function startBusyPool(
+      options: {
+        multiplexQueries?: boolean
+        max?: number
+        maxQueueDepth?: number
+        queryTimeoutMs?: number
+      } = {}
+    ) {
+      let release!: () => void
+      const held = new Promise<void>((resolve) => {
+        release = resolve
+      })
+      const executedSql: string[] = []
+      const executedParams: Array<string | null> = []
+      const server = new FakePgServer({
+        onDescribe: () => ({ fields: [field] }),
+        onQuery: async ({ sql, params }) => {
+          executedSql.push(sql)
+          executedParams.push(params[0] ? Buffer.from(params[0]).toString('utf8') : null)
+          if (sql === 'SELECT held') await held
+          return {
+            fields: [field],
+            rows: [['7']],
+            command: sql === 'BEGIN' ? 'BEGIN' : sql.startsWith('SET') ? 'SET' : 'SELECT 1',
+          }
+        },
+      })
+      servers.push(server)
+      const port = await server.start()
+      const pool = new Pool({ host: '127.0.0.1', port, sslmode: 'disable', max: 1, ...options })
+      const first = pool.query('SELECT held')
+      await vi.waitFor(() => expect(executedSql).toContain('SELECT held'))
+      return {
+        server,
+        pool,
+        first,
+        release,
+        executedSql,
+        executedParams,
+      }
+    }
+
+    it('defaults multiplexQueries to false so queries wait for an exclusive client at capacity', async () => {
+      const { pool, first, release } = await startBusyPool()
+      pools.push(pool)
+
+      const second = pool.query('SELECT ok')
+      expect(pool.waitingCount).toBe(1)
+
+      release()
+      await expect(Promise.all([first, second])).resolves.toHaveLength(2)
+      expect(pool.stats().acquiredTotal).toBe(2)
+      expect(pool.stats().active).toBe(0)
+    })
+
+    it('pipelines pool.query onto an established busy lane when multiplexQueries is true', async () => {
+      const { pool, first, release, executedSql } = await startBusyPool({
+        multiplexQueries: true,
+      })
+      pools.push(pool)
+
+      let second!: ReturnType<typeof pool.query>
+      try {
+        second = pool.query('SELECT ok')
+        expect(pool.waitingCount).toBe(0)
+        expect(pool.totalCount).toBe(1)
+      } finally {
+        release()
+      }
+
+      await expect(Promise.all([first, second])).resolves.toHaveLength(2)
+      expect(executedSql).toEqual(['SELECT held', 'SELECT ok'])
+      expect(pool.stats().acquiredTotal).toBe(1)
+      expect(pool.stats().active).toBe(0)
+    })
+
+    it('acquires warm idle connections synchronously so initial bursts share lanes up to max', async () => {
+      let releaseHeld!: () => void
+      const heldGate = new Promise<void>((resolve) => {
+        releaseHeld = resolve
+      })
+      const server = new FakePgServer({
+        onDescribe: () => ({ fields: [field] }),
+        onQuery: async ({ sql }) => {
+          if (sql.includes('HELD')) await heldGate
+          return { fields: [field], rows: [['7']], command: 'SELECT 1' }
+        },
+      })
+      servers.push(server)
+      const port = await server.start()
+
+      const pool = new Pool({
+        host: '127.0.0.1',
+        port,
+        sslmode: 'disable',
+        max: 2,
+        multiplexQueries: true,
+      })
+      pools.push(pool)
+
+      // Warm up 2 connections into the idle list
+      const [c1, c2] = await Promise.all([pool.connect(), pool.connect()])
+      c1.release()
+      c2.release()
+      expect(pool.idleCount).toBe(2)
+
+      // 4 concurrent queries: first 2 take the 2 idle connections synchronously as lanes, next 2 share them
+      const queries = [
+        pool.query('SELECT HELD 1'),
+        pool.query('SELECT HELD 2'),
+        pool.query('SELECT SHARED 3'),
+        pool.query('SELECT SHARED 4'),
+      ]
+      expect(pool.waitingCount).toBe(0)
+
+      releaseHeld()
+      const res = await Promise.all(queries)
+      expect(res).toHaveLength(4)
+      expect(pool.idleCount).toBe(2)
+    })
+
+    it('HIGH-2: never shares unestablished lanes and bounds inflight per lane by maxQueueDepth', async () => {
+      const { pool, first, release } = await startBusyPool({
+        multiplexQueries: true,
+        maxQueueDepth: 2,
+      })
+      pools.push(pool)
+
+      // first is inflight=1; second brings established lane to inflight=2 (maxQueueDepth); third must wait
+      const second = pool.query('SELECT second')
+      expect(pool.waitingCount).toBe(0)
+
+      const third = pool.query('SELECT third')
+      expect(pool.waitingCount).toBe(1)
+
+      release()
+      await expect(Promise.all([first, second, third])).resolves.toHaveLength(3)
+      expect(pool.stats().active).toBe(0)
+    })
+
+    it('permits multiplexing when queryTimeoutMs is 0 and disables it when queryTimeoutMs > 0', async () => {
+      const zeroTimeout = await startBusyPool({ multiplexQueries: true, queryTimeoutMs: 0 })
+      pools.push(zeroTimeout.pool)
+      const zeroSecond = zeroTimeout.pool.query('SELECT zero_timeout_shared')
+      expect(zeroTimeout.pool.waitingCount).toBe(0)
+      zeroTimeout.release()
+      await expect(Promise.all([zeroTimeout.first, zeroSecond])).resolves.toHaveLength(2)
+
+      const positiveTimeout = await startBusyPool({ multiplexQueries: true, queryTimeoutMs: 5_000 })
+      pools.push(positiveTimeout.pool)
+      const posSecond = positiveTimeout.pool.query('SELECT queued_due_to_timeout')
+      expect(positiveTimeout.pool.waitingCount).toBe(1)
+      positiveTimeout.release()
+      await expect(Promise.all([positiveTimeout.first, posSecond])).resolves.toHaveLength(2)
+    })
+
+    it('BLOCK-3: snapshots QueryRequest text and values synchronously before dispatch', async () => {
+      const { pool, first, release, executedSql, executedParams } = await startBusyPool({
+        multiplexQueries: true,
+      })
+      pools.push(pool)
+
+      const req = { text: 'SELECT $1::text AS v', values: ['safe'] }
+      const second = pool.query(req)
+      req.text = 'SET search_path = evil'
+      req.values[0] = 'mutated'
+
+      release()
+      await Promise.all([first, second])
+      expect(executedSql).toContain('SELECT $1::text AS v')
+      expect(executedSql).not.toContain('SET search_path = evil')
+      expect(executedParams).toContain('safe')
+      expect(executedParams).not.toContain('mutated')
+    })
+
+    it('bypasses shared lanes for session-changing, COPY, multi-statement, named, prepare:false, and abortable queries and respects waiters', async () => {
+      const { pool, first, release } = await startBusyPool({ multiplexQueries: true })
+      pools.push(pool)
+
+      const bypasses = [
+        pool.query('BEGIN'),
+        pool.query('SET work_mem = "1MB"'),
+        pool.query('COPY t FROM STDIN'),
+        pool.query('SELECT 1; SELECT 2'),
+        pool.query({ text: 'SELECT 1', name: 'named_stmt' }),
+        pool.query({ text: 'SELECT 1', prepare: false }),
+        pool.query({ text: 'SELECT 1', timeoutMs: 5_000 }),
+        pool.connect().then((c) => {
+          c.release()
+          return 'waiter'
+        }),
+        pool.query('SELECT ok'),
+      ]
+
+      expect(pool.waitingCount).toBe(bypasses.length)
+      release()
+      await first
+      const settled = await Promise.allSettled(bypasses)
+      // At least BEGIN/SET/multi/named/prepare:false/timeout/waiter/SELECT ok resolve; COPY fails with 57014/no handler
+      expect(settled.filter((s) => s.status === 'fulfilled').length).toBeGreaterThanOrEqual(8)
+    })
+
+    it('MEDIUM-6: releases shared lanes synchronously on shutdown without unhandled rejections', async () => {
+      const unhandled: unknown[] = []
+      const onUnhandled = (reason: unknown) => unhandled.push(reason)
+      process.on('unhandledRejection', onUnhandled)
+      try {
+        const { pool, first, release } = await startBusyPool({ multiplexQueries: true })
+        const second = pool.query('SELECT ok')
+        const ending = pool.end()
+
+        await expect(pool.query('SELECT after_end')).rejects.toSatisfy(
+          (err: unknown) => err instanceof PoolError && err.code === 'POOL_CLOSED'
+        )
+        release()
+        await Promise.allSettled([first, second])
+        await ending
+        expect(pool.stats().total).toBe(0)
+        expect(unhandled).toHaveLength(0)
+      } finally {
+        process.off('unhandledRejection', onUnhandled)
+      }
+    })
+  })
 })

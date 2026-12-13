@@ -20,22 +20,6 @@ import {
 } from './config.js'
 import { Cursor, type CursorOptions } from './cursor.js'
 import { BudgetExceededError, ConnectionError, ProtocolError, QueryAbortedError } from './errors.js'
-import {
-  type BatchMessageHost,
-  batchHasConflictingName,
-  computeInitialParamOidsFromStep,
-  createInternalStep,
-  enforceRowBudgets,
-  failStepInBatch,
-  handleBatchMessage,
-  type InternalStep,
-  isCopyStatement,
-  type QueuedBatch,
-  type StepRequest,
-  settleBatchFailure,
-  stringToStepRequest,
-  toStepRequest,
-} from './pipeline-queue.js'
 import { PreparedStatementCache, type PreparedStatementEntry } from './prepared-cache.js'
 import { RowDecoder } from './row-decoder.js'
 import { checkTargetSessionAttrs } from './session-attrs.js'
@@ -47,10 +31,13 @@ import {
 import { type StartupAuthHost, StartupAuthSession } from './startup-auth.js'
 import { QueryStream, type QueryStreamOptions } from './stream.js'
 import { dialEndpoint, sendCancelRequest, type Transport } from './transport.js'
-import { attachCallerStack, encodeQueryParams, SQLSTATE } from './wire-helpers.js'
+import { attachCallerStack, encodeQueryParams, parseCommandTag, SQLSTATE } from './wire-helpers.js'
 
 const EMPTY_PARAM_VALUES: readonly unknown[] = []
 const CORK_FLUSH_BYTES = 1024
+const COPY_STATEMENT_RE = /^\s*copy\b/i
+const NOOP_RESOLVE = () => {}
+const NOOP_REJECT = () => {}
 
 export type ConnectionState =
   | 'new'
@@ -134,6 +121,183 @@ export interface PipelineOptions {
   signal?: AbortSignal | undefined
 }
 
+interface StepRequest {
+  readonly text: string
+  readonly hasExplicitText: boolean
+  readonly values?: ReadonlyArray<unknown> | undefined
+  readonly name?: string | undefined
+  readonly types?: ReadonlyArray<number> | undefined
+  readonly typeRegistry?: TypeRegistry | undefined
+  readonly binary?: boolean | undefined
+  readonly prepare?: boolean | undefined
+  readonly rowMode?: RowMode | undefined
+  readonly signal?: AbortSignal | undefined
+  readonly timeoutMs?: number | undefined
+  readonly maxRows?: number | undefined
+  readonly maxResultBytes?: number | undefined
+  readonly onRow?: ((row: unknown) => void) | undefined
+  readonly onSimpleResult?: ((result: QueryResult<unknown>) => void) | undefined
+}
+
+interface InternalStep {
+  request: StepRequest
+  mode: 'simple' | 'describe' | 'extended'
+  cacheKey?: string | undefined
+  statementName?: string | undefined
+  saveToCache?: boolean | undefined
+  usedAutoPrepare?: boolean | undefined
+  parseComplete?: boolean | undefined
+  described?: boolean | undefined
+  expectedSyncs: number
+  syncsSeen: number
+  paramTypes: readonly number[]
+  fields: readonly FieldDescription[]
+  rowDecoder?: RowDecoder | undefined
+  rows: unknown[]
+  rowCount: number | null
+  command: string
+  bytesUsed: number
+  seenRowCount: number
+  error?: Error | undefined
+  pendingResult?: QueryResult<unknown> | undefined
+  settledTxStatus?: TransactionStatus | undefined
+  completed: boolean
+  settled?: boolean | undefined
+  resolve: (result: QueryResult<unknown>) => void
+  reject: (error: Error) => void
+  cleanupAbort?: (() => void) | undefined
+}
+
+interface QueuedBatch {
+  kind: 'startup' | 'query' | 'pipeline' | 'raw' | 'sync-barrier'
+  steps: InternalStep[]
+  currentStepIndex: number
+  expectedReadyCount: number
+  readyCount: number
+  continueOnError: boolean
+  cancelSent?: boolean | undefined
+  sawCancelError?: boolean | undefined
+  pipelineError?: Error | undefined
+  payload?: Buffer | undefined
+  cleanupAbort?: (() => void) | undefined
+  rawHandler?: RawBatchHandler | undefined
+  rawController?: RawBatchController | undefined
+  rawCleanupAbort?: (() => void) | undefined
+  /** No signal, timeout, COPY, or simple query: safe to pipeline behind other queries. */
+  pipelinable?: boolean | undefined
+}
+
+function toStepRequest<T>(request: QueryRequest<T>): StepRequest {
+  const onRow = request.onRow
+  const onSimpleResult = request.onSimpleResult
+  return {
+    text: request.text ?? '',
+    hasExplicitText: typeof request.text === 'string',
+    values: request.values,
+    name: request.name,
+    types: request.types,
+    typeRegistry: request.typeRegistry,
+    binary: request.binary,
+    prepare: request.prepare,
+    rowMode: request.rowMode,
+    signal: request.signal,
+    timeoutMs: request.timeoutMs,
+    maxRows: request.maxRows,
+    maxResultBytes: request.maxResultBytes,
+    onRow: onRow ? (row) => onRow(row as T) : undefined,
+    onSimpleResult: onSimpleResult ? (res) => onSimpleResult(res as QueryResult<T>) : undefined,
+  }
+}
+
+function stringToStepRequest(sql: string, values?: ReadonlyArray<unknown>): StepRequest {
+  return {
+    text: sql,
+    hasExplicitText: true,
+    values,
+  }
+}
+
+function createInternalStep(
+  request: StepRequest,
+  mode: InternalStep['mode'],
+  cacheKey?: string,
+  statementName?: string,
+  saveToCache?: boolean,
+  paramTypes: readonly number[] = [],
+  fields: readonly FieldDescription[] = [],
+  usedAutoPrepare?: boolean
+): InternalStep {
+  return {
+    request,
+    mode,
+    cacheKey,
+    statementName,
+    saveToCache,
+    usedAutoPrepare,
+    parseComplete: undefined,
+    described: undefined,
+    expectedSyncs: 1,
+    syncsSeen: 0,
+    paramTypes,
+    fields,
+    rowDecoder: undefined,
+    rows: [],
+    rowCount: null,
+    command: '',
+    bytesUsed: 0,
+    seenRowCount: 0,
+    error: undefined,
+    pendingResult: undefined,
+    settledTxStatus: undefined,
+    completed: false,
+    settled: undefined,
+    resolve: NOOP_RESOLVE,
+    reject: NOOP_REJECT,
+  }
+}
+
+function batchHasConflictingName(batch: QueuedBatch, name: string, text: string): boolean {
+  for (let i = 0; i < batch.steps.length; i++) {
+    const s = batch.steps[i]!
+    if (s.statementName === name && s.request.hasExplicitText && s.request.text !== text) {
+      return true
+    }
+  }
+  return false
+}
+
+function missingQueryCompletion(): ConnectionError {
+  return new ConnectionError(
+    'CONNECTION_CLOSED',
+    'Query did not receive completion before ReadyForQuery',
+    { outcome: 'unknown' }
+  )
+}
+
+function settleBatchFailure(
+  batch: QueuedBatch,
+  err: Error,
+  mode: 'unsettled' | 'uncompleted' = 'unsettled'
+): void {
+  batch.cleanupAbort?.()
+  batch.cleanupAbort = undefined
+  if (batch.kind === 'raw') {
+    batch.rawCleanupAbort?.()
+    batch.rawCleanupAbort = undefined
+    batch.rawHandler?.onError(err)
+  }
+  const skipCompleted = mode === 'uncompleted'
+  for (let i = 0; i < batch.steps.length; i++) {
+    const step = batch.steps[i]!
+    if (skipCompleted ? step.completed : step.settled) continue
+    step.cleanupAbort?.()
+    step.error = err
+    step.completed = true
+    step.settled = true
+    step.reject(err)
+  }
+}
+
 /**
  * Single physical PostgreSQL connection state machine.
  * Uses direct socket callbacks + `FrameReader` + `MessageEncoder` with zero hot-path EventEmitter overhead.
@@ -175,7 +339,6 @@ export class Connection implements AsyncDisposable {
   }
   private readonly authSession = new StartupAuthSession()
   private readonly startupAuthHost: StartupAuthHost
-  private readonly batchMessageHost: BatchMessageHost
   private connectDone:
     | {
         resolve: () => void
@@ -201,26 +364,6 @@ export class Connection implements AsyncDisposable {
       onDataRowRaw: (buf, payloadOffset, payloadByteLength, fieldCount) =>
         this.onRawDataRow(buf, payloadOffset, payloadByteLength, fieldCount),
     })
-    this.batchMessageHost = {
-      recordNamedStatement: (name, text) => {
-        this.namedStatements.set(name, text)
-      },
-      writePacket: (packet) => this.writePacket(packet),
-      maybeSavePreparedEntry: (step) => this.maybeSavePreparedEntry(step),
-      handleCacheError: (step) => this.handleCacheError(step),
-      clearPendingSteps: (steps, startIndex) => this.clearPendingSteps(steps, startIndex),
-      setTxStatus: (status) => {
-        this._txStatus = status
-      },
-      completeReadyForQuery: (batch) => {
-        if (batch.cancelSent && !batch.sawCancelError) {
-          this.needsCancelSyncBarrier = true
-        }
-        // Transition state before resolving caller promises
-        this.activeBatch = undefined
-        this.pumpQueue()
-      },
-    }
     this.startupAuthHost = {
       config: this.config,
       encoder: this.encoder,
@@ -1130,7 +1273,7 @@ export class Connection implements AsyncDisposable {
         stepRequest.signal === undefined &&
         !hasTimeout &&
         step.mode === 'extended' &&
-        !isCopyStatement(step.request.text),
+        !COPY_STATEMENT_RE.test(step.request.text),
     }
 
     const resultPromise = new Promise<QueryResult<T>>((resolve, reject) => {
@@ -1255,12 +1398,8 @@ export class Connection implements AsyncDisposable {
     stepRequest: StepRequest,
     preferredFormat: WireFormat
   ): readonly number[] {
-    return computeInitialParamOidsFromStep(
-      stepRequest,
-      this.config.typeRegistry,
-      preferredFormat,
-      resolveParamOids
-    )
+    const registry = stepRequest.typeRegistry ?? this.config.typeRegistry
+    return resolveParamOids(registry, stepRequest.values, preferredFormat, stepRequest.types)
   }
 
   private encodeQueryIntoEncoder(
@@ -1790,7 +1929,7 @@ export class Connection implements AsyncDisposable {
 
     if (batch.kind === 'sync-barrier') {
       if (msg.kind === 'ErrorResponse' || msg.kind === 'ReadyForQuery') {
-        handleBatchMessage(this.batchMessageHost, batch, msg)
+        this.handleBatchMessage(batch, msg)
       }
       return
     }
@@ -1813,7 +1952,7 @@ export class Connection implements AsyncDisposable {
       return
     }
 
-    handleBatchMessage(this.batchMessageHost, batch, msg)
+    this.handleBatchMessage(batch, msg)
   }
 
   private handleParameterStatus(name: string, value: string): void {
@@ -1852,6 +1991,274 @@ export class Connection implements AsyncDisposable {
     const done = this.connectDone
     this.connectDone = undefined
     done?.reject(err)
+  }
+
+  private handleBatchMessage(batch: QueuedBatch, msg: BackendMessage): void {
+    const step = batch.steps[batch.currentStepIndex]
+
+    switch (msg.kind) {
+      case 'ParseComplete':
+        if (step) {
+          step.parseComplete = true
+          if (step.request.name && step.request.hasExplicitText) {
+            this.namedStatements.set(step.request.name, step.request.text)
+          }
+        }
+        return
+
+      case 'BindComplete':
+      case 'CloseComplete':
+      case 'DataRow':
+      case 'PortalSuspended':
+        return
+
+      case 'CopyInResponse': {
+        const enc = new MessageEncoder({ slabSize: 128 })
+          .begin()
+          .copyFail('COPY FROM STDIN is not supported')
+        if (step?.mode !== 'simple') {
+          enc.sync()
+        }
+        this.writePacket(enc.flush())
+        return
+      }
+
+      case 'ParameterDescription':
+        if (step) {
+          step.paramTypes = msg.dataTypeIDs
+        }
+        return
+
+      case 'RowDescription':
+        if (step && !step.completed) {
+          step.described = true
+          step.fields = msg.fields
+          this.maybeSavePreparedEntry(step)
+        }
+        return
+
+      case 'NoData':
+        if (step && !step.completed) {
+          step.described = true
+          step.fields = []
+          this.maybeSavePreparedEntry(step)
+        }
+        return
+
+      case 'CommandComplete':
+        this.handleCommandComplete(batch, step, msg.text)
+        return
+
+      case 'EmptyQueryResponse':
+        this.handleEmptyQueryComplete(batch, step)
+        return
+
+      case 'ErrorResponse':
+        this.handleBatchErrorResponse(batch, step, msg.error)
+        return
+
+      case 'ReadyForQuery':
+        this.handleBatchReadyForQuery(batch, step, msg.status)
+        return
+    }
+  }
+
+  private resetSimpleStepForNextStatement(step: InternalStep): void {
+    step.fields = []
+    step.rows = []
+    step.rowCount = null
+    step.command = ''
+    step.seenRowCount = 0
+    step.bytesUsed = 0
+  }
+
+  private finishErroredStep(batch: QueuedBatch, step: InternalStep): void {
+    if (batch.kind === 'query' && step.mode === 'simple') {
+      this.resetSimpleStepForNextStatement(step)
+      return
+    }
+    step.completed = true
+    step.cleanupAbort?.()
+    batch.currentStepIndex++
+  }
+
+  private completeStepWithResult(
+    batch: QueuedBatch,
+    step: InternalStep,
+    result: QueryResult<unknown>,
+    updateCommandMeta: boolean
+  ): void {
+    if (batch.kind === 'query' && step.mode === 'simple') {
+      step.request.onSimpleResult?.(result)
+      step.pendingResult = result
+      this.resetSimpleStepForNextStatement(step)
+      return
+    }
+    if (updateCommandMeta) {
+      step.command = result.command
+      step.rowCount = result.rowCount
+    }
+    step.completed = true
+    step.cleanupAbort?.()
+    step.pendingResult = result
+    batch.currentStepIndex++
+  }
+
+  private handleCommandComplete(
+    batch: QueuedBatch,
+    step: InternalStep | undefined,
+    tagText: string
+  ): void {
+    if (!step) return
+    if (step.completed) {
+      batch.currentStepIndex++
+      return
+    }
+    if (step.error !== undefined) {
+      this.finishErroredStep(batch, step)
+      return
+    }
+    const parsed = parseCommandTag(tagText)
+    const rowCount =
+      parsed.rowCount !== null
+        ? parsed.rowCount
+        : step.rowCount === null && step.seenRowCount > 0
+          ? step.seenRowCount
+          : step.rowCount
+    this.completeStepWithResult(
+      batch,
+      step,
+      {
+        command: parsed.command,
+        rowCount,
+        ...(parsed.oid !== null ? { oid: parsed.oid } : {}),
+        fields: step.fields,
+        rows: step.rows,
+      },
+      true
+    )
+  }
+
+  private handleEmptyQueryComplete(batch: QueuedBatch, step: InternalStep | undefined): void {
+    if (!step) return
+    if (step.completed) {
+      batch.currentStepIndex++
+      return
+    }
+    if (step.error !== undefined) {
+      this.finishErroredStep(batch, step)
+      return
+    }
+    this.completeStepWithResult(
+      batch,
+      step,
+      { command: '', rowCount: 0, fields: [], rows: [] },
+      false
+    )
+  }
+
+  private handleBatchErrorResponse(
+    batch: QueuedBatch,
+    step: InternalStep | undefined,
+    err: DatabaseError
+  ): void {
+    if (err.code === SQLSTATE.QUERY_CANCELED) {
+      batch.sawCancelError = true
+    }
+    if (batch.kind === 'sync-barrier') {
+      return
+    }
+    if (step?.saveToCache && step.cacheKey !== undefined) {
+      this.handleCacheError(step)
+    }
+    if (!batch.continueOnError && batch.pipelineError === undefined) {
+      batch.pipelineError = err
+      this.clearPendingSteps(batch.steps, batch.currentStepIndex + 1)
+    }
+    if (step && !step.completed) {
+      step.error = err
+      step.completed = true
+      step.cleanupAbort?.()
+    }
+    batch.currentStepIndex++
+  }
+
+  private handleBatchReadyForQuery(
+    batch: QueuedBatch,
+    step: InternalStep | undefined,
+    status: TransactionStatus
+  ): void {
+    this._txStatus = status
+    if (batch.kind === 'sync-barrier') {
+      if (batch.cancelSent && !batch.sawCancelError) {
+        this.needsCancelSyncBarrier = true
+      }
+      this.activeBatch = undefined
+      this.pumpQueue()
+      return
+    }
+    batch.readyCount++
+
+    if (step && batch.kind === 'query' && step.mode === 'simple' && !step.completed) {
+      if (step.pendingResult !== undefined || step.error !== undefined) {
+        step.completed = true
+        step.cleanupAbort?.()
+      }
+      batch.currentStepIndex++
+    }
+
+    if (step && step.mode === 'describe' && !step.completed) {
+      step.completed = true
+      step.cleanupAbort?.()
+      step.pendingResult = { command: '', rowCount: 0, fields: step.fields, rows: [] }
+      batch.currentStepIndex++
+    }
+
+    if (batch.readyCount < batch.expectedReadyCount) {
+      if (batch.kind === 'pipeline' && batch.continueOnError) {
+        const readyStep = batch.steps[batch.readyCount - 1]
+        if (readyStep && !readyStep.settled) {
+          readyStep.completed = true
+          readyStep.settled = true
+          readyStep.settledTxStatus = status
+          readyStep.cleanupAbort?.()
+          this.settleStepOutcome(readyStep, missingQueryCompletion())
+        }
+      }
+      return
+    }
+
+    batch.cleanupAbort?.()
+    batch.cleanupAbort = undefined
+    this.clearPendingSteps(batch.steps)
+    if (batch.cancelSent && !batch.sawCancelError) {
+      this.needsCancelSyncBarrier = true
+    }
+    // Transition connection state before resolving caller promises
+    this.activeBatch = undefined
+    this.pumpQueue()
+
+    const fallbackErr = batch.pipelineError ?? missingQueryCompletion()
+    for (let i = 0; i < batch.steps.length; i++) {
+      const s = batch.steps[i]!
+      if (!s.settled) {
+        s.completed = true
+        s.settled = true
+        s.settledTxStatus = status
+        s.cleanupAbort?.()
+        this.settleStepOutcome(s, fallbackErr)
+      }
+    }
+  }
+
+  private settleStepOutcome(step: InternalStep, fallbackErr: Error): void {
+    if (step.error !== undefined) {
+      step.reject(step.error)
+    } else if (step.pendingResult !== undefined) {
+      step.resolve(step.pendingResult)
+    } else {
+      step.reject(fallbackErr)
+    }
   }
 
   private handleCacheError(step: InternalStep): void {
@@ -1917,15 +2324,7 @@ export class Connection implements AsyncDisposable {
     const step = batch.steps[batch.currentStepIndex]
     if (step === undefined || step.completed) return
 
-    if (
-      !enforceRowBudgets(
-        batch,
-        step,
-        payloadByteLength,
-        this.config.maxRows,
-        this.config.maxResultBytes
-      )
-    ) {
+    if (!this.enforceRowBudgets(batch, step, payloadByteLength)) {
       return
     }
 
@@ -1942,7 +2341,57 @@ export class Connection implements AsyncDisposable {
         step.rows.push(materialized)
       }
     } catch (err) {
-      failStepInBatch(batch, step, err instanceof Error ? err : new Error(String(err)))
+      this.failStepInBatch(batch, step, err instanceof Error ? err : new Error(String(err)))
+    }
+  }
+
+  private enforceRowBudgets(
+    batch: QueuedBatch,
+    step: InternalStep,
+    payloadByteLength: number
+  ): boolean {
+    step.seenRowCount++
+    const maxRows = step.request.maxRows ?? this.config.maxRows
+    if (maxRows !== undefined && step.seenRowCount > maxRows) {
+      this.failStepInBatch(
+        batch,
+        step,
+        new BudgetExceededError(
+          'MAX_ROWS_EXCEEDED',
+          `Query exceeded maxRows limit (${maxRows})`,
+          maxRows,
+          step.seenRowCount
+        )
+      )
+      return false
+    }
+
+    step.bytesUsed += payloadByteLength
+    const maxBytes = step.request.maxResultBytes ?? this.config.maxResultBytes
+    if (maxBytes !== undefined && step.bytesUsed > maxBytes) {
+      this.failStepInBatch(
+        batch,
+        step,
+        new BudgetExceededError(
+          'MAX_RESULT_BYTES_EXCEEDED',
+          `Query exceeded maxResultBytes limit (${maxBytes})`,
+          maxBytes,
+          step.bytesUsed
+        )
+      )
+      return false
+    }
+
+    return true
+  }
+
+  private failStepInBatch(batch: QueuedBatch, step: InternalStep, err: Error): void {
+    step.error = err
+    step.completed = true
+    step.cleanupAbort?.()
+    if (batch.kind === 'pipeline') {
+      step.settled = true
+      step.reject(err)
     }
   }
 }
