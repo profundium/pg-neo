@@ -2,13 +2,21 @@ import { describe, expect, it } from 'vitest'
 import { decodeUtf8Bytes } from '../src/arrays.js'
 import {
   decodeTextBinary,
+  encodeDateBinary,
   encodeInt4Binary,
   encodeInt8Binary,
+  encodeTimestampBinary,
   encodeUuidBinary,
 } from '../src/binary-codecs.js'
 import { OID } from '../src/oids.js'
-import { createTypeRegistry, resolveParamOids, wrapLegacyTypeParsers } from '../src/registry.js'
+import {
+  createTypeRegistry,
+  resolveParamOids,
+  TypeRegistry,
+  wrapLegacyTypeParsers,
+} from '../src/registry.js'
 import { formatDateText } from '../src/text-codecs.js'
+import type { EncodeContext, EncodedParameter } from '../src/types.js'
 
 describe('TypeRegistry presets and codecs', () => {
   it('pg8 preset matches pg v8 semantics (int8/numeric string, text default)', () => {
@@ -268,5 +276,68 @@ describe('TypeRegistry presets and codecs', () => {
 
     expect(resolveParamOids(pg8Reg, [5, 'a'], 1)).toEqual([])
     expect(resolveParamOids(pg8Reg, [5], 1, [23])).toEqual([23])
+  })
+
+  it('preserves TypeRegistry subclass encodeParameter overrides on bind path', () => {
+    class CustomEncodeRegistry extends TypeRegistry {
+      override encodeParameter(value: unknown, ctx: Partial<EncodeContext> = {}): EncodedParameter {
+        if (value === 'magic') {
+          return { oid: OID.TEXT, format: 0, value: Buffer.from('OVERRIDE', 'utf8') }
+        }
+        return super.encodeParameter(value, ctx)
+      }
+    }
+    const reg = new CustomEncodeRegistry(new Map())
+    expect(reg.encodeBindParameter('magic').value).toEqual(Buffer.from('OVERRIDE', 'utf8'))
+    expect(reg.encodeBindParam('magic', 0, undefined).value).toEqual(
+      Buffer.from('OVERRIDE', 'utf8')
+    )
+    expect(Buffer.from(reg.encodeBindParam('plain', 0, undefined).value!).toString()).toBe('plain')
+  })
+
+  it('rejects objects whose toJSON returns undefined instead of encoding SQL NULL', () => {
+    const reg = createTypeRegistry()
+    const bad = { toJSON: () => undefined }
+    expect(() => reg.encodeParameter(bad)).toThrow(TypeError)
+    expect(() => reg.encodeBindParameter(bad)).toThrow(TypeError)
+    expect(() => reg.encodeBindParam(bad, 1, OID.JSON)).toThrow(TypeError)
+    expect(() => reg.encodeBindParam(bad, 1, OID.JSONB)).toThrow(TypeError)
+  })
+
+  it('freezes stored codecs so getCodec callers cannot stale cached cell decoders', () => {
+    const reg = createTypeRegistry()
+    const textCodec = reg.getCodec(OID.TEXT)
+    expect(Object.isFrozen(textCodec)).toBe(true)
+    expect(reg.cellDecoder(OID.TEXT, 0)(Buffer.from('ok'), 0, 2)).toBe('ok')
+  })
+
+  it('caps cached cell decoders for arbitrary unknown OIDs', () => {
+    const reg = createTypeRegistry()
+    const buf = Buffer.from('42')
+    for (let oid = 1_000_000; oid < 1_000_700; oid++) {
+      expect(reg.cellDecoder(oid, 0)(buf, 0, 2)).toBe('42')
+    }
+    const cache = (reg as unknown as { cellDecoders: Map<number, unknown> }).cellDecoders
+    expect(cache.size).toBeLessThanOrEqual(512)
+  })
+
+  it('decodes binary uuid, utc date, and utc timestamp via fast cell decoders', () => {
+    const reg = createTypeRegistry({ preset: 'modern' })
+    const uuidBytes = encodeUuidBinary('550e8400-e29b-41d4-a716-446655440000')
+    expect(reg.cellDecoder(OID.UUID, 1)(Buffer.from(uuidBytes), 0, 16)).toBe(
+      '550e8400-e29b-41d4-a716-446655440000'
+    )
+
+    const d = new Date('2025-03-15T00:00:00.000Z')
+    const dateBuf = Buffer.from(encodeDateBinary(d, true))
+    expect((reg.cellDecoder(OID.DATE, 1)(dateBuf, 0, 4) as Date).toISOString()).toBe(
+      '2025-03-15T00:00:00.000Z'
+    )
+
+    const ts = new Date('2025-03-15T12:34:56.789Z')
+    const tsBuf = Buffer.from(encodeTimestampBinary(ts, true))
+    expect((reg.cellDecoder(OID.TIMESTAMP, 1)(tsBuf, 0, 8) as Date).toISOString()).toBe(
+      '2025-03-15T12:34:56.789Z'
+    )
   })
 })

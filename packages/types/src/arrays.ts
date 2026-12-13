@@ -1,4 +1,7 @@
+import { decodeIntText } from './text-codecs.js'
 import type { EncodeContext } from './types.js'
+
+const ASCII_ZERO = 48 /* '0' */
 
 const textDecoder = new TextDecoder('utf-8', { ignoreBOM: true })
 
@@ -119,6 +122,59 @@ export function decodeTextArray<T>(
     }
   }
   return parsed
+}
+
+/** @internal Fast path for flat text int2/int4/oid arrays without quotes or bounds prefixes. */
+export function decodeTextIntArray(input: string): unknown[] {
+  const end = input.length - 1
+  if (end < 1 || input.charCodeAt(0) !== 123 /* '{' */ || input.charCodeAt(end) !== 125 /* '}' */) {
+    return decodeTextArray(input, decodeIntText)
+  }
+  if (end === 1) return []
+
+  const result: (number | null)[] = []
+  let pos = 1
+  while (pos < end) {
+    if (
+      pos + 4 <= end &&
+      input.charCodeAt(pos) === 78 /* 'N' */ &&
+      input.charCodeAt(pos + 1) === 85 /* 'U' */ &&
+      input.charCodeAt(pos + 2) === 76 /* 'L' */ &&
+      input.charCodeAt(pos + 3) === 76 /* 'L' */
+    ) {
+      pos += 4
+      result.push(null)
+    } else {
+      const next = parseIntArrayToken(input, pos, end, result)
+      if (next === -1) return decodeTextArray(input, decodeIntText)
+      pos = next
+    }
+    if (pos === end) return result
+    if (input.charCodeAt(pos++) !== 44 /* ',' */) break
+  }
+  return decodeTextArray(input, decodeIntText)
+}
+
+function parseIntArrayToken(
+  input: string,
+  pos: number,
+  end: number,
+  out: (number | null)[]
+): number {
+  const negative = input.charCodeAt(pos) === 45 /* '-' */
+  if (negative) pos++
+  const start = pos
+  let n = 0
+  while (pos < end) {
+    const digit = input.charCodeAt(pos) - ASCII_ZERO
+    if (digit < 0 || digit > 9) break
+    n = n * 10 + digit
+    pos++
+  }
+  // Outside canonical integer widths, fall back to the general parser
+  if (pos === start || pos - start > 10) return -1
+  out.push(negative ? -n : n)
+  return pos
 }
 
 /**

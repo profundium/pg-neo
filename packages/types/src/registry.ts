@@ -1,7 +1,18 @@
 import { decodeUtf8Bytes } from './arrays.js'
 import { buildBuiltinCodecs, deriveArrayCodecs } from './builtins.js'
-import type { ResolvedEncodeContext } from './param-encoder.js'
-import { encodeParameter } from './param-encoder.js'
+import {
+  type CellDecoder,
+  cellBytes,
+  toBinaryCellDecoder,
+  toTextCellDecoder,
+  utf8Cell,
+} from './cell-decoders.js'
+import {
+  type BindParameter,
+  encodeBindParameter,
+  encodeBindValue,
+  encodeParameter,
+} from './param-encoder.js'
 import type {
   CreateTypeRegistryOptions,
   EncodeContext,
@@ -13,6 +24,9 @@ import type {
   WireFormat,
 } from './types.js'
 
+const MAX_CACHED_CELL_DECODERS = 512
+const EMPTY_OIDS: readonly number[] = Object.freeze([])
+
 /**
  * Immutable PostgreSQL type registry handling text & binary field decoding
  * and parameter encoding with `pg8` and `modern` presets.
@@ -23,6 +37,8 @@ export class TypeRegistry {
   private readonly encodeDatesAsUtc: boolean | (() => boolean) | undefined
   private readonly codecs: ReadonlyMap<number, TypeCodec>
   private readonly legacyParsers: LegacyTypeParsers | undefined
+  private readonly cellDecoders = new Map<number, CellDecoder>()
+  private readonly hasEncodeOverride: boolean
 
   constructor(
     codecs: ReadonlyMap<number, TypeCodec>,
@@ -33,16 +49,21 @@ export class TypeRegistry {
       legacyParsers?: LegacyTypeParsers | undefined
     } = {}
   ) {
-    this.codecs = new Map(codecs)
+    const frozen = new Map<number, TypeCodec>()
+    for (const [oid, codec] of codecs) {
+      frozen.set(oid, Object.freeze({ ...codec }))
+    }
+    this.codecs = frozen
     this.preset = options.preset ?? 'pg8'
     this.utcTimestamps = options.utcTimestamps ?? this.preset === 'modern'
     this.encodeDatesAsUtc = options.encodeDatesAsUtc
     this.legacyParsers = options.legacyParsers
+    this.hasEncodeOverride = this.encodeParameter !== TypeRegistry.prototype.encodeParameter
   }
 
-  private shouldEncodeDatesAsUtc(ctx: Pick<EncodeContext, 'utcTimestamps'>): boolean {
-    if (ctx.utcTimestamps !== undefined) {
-      return ctx.utcTimestamps
+  private shouldEncodeDatesAsUtc(utcOverride?: boolean): boolean {
+    if (utcOverride !== undefined) {
+      return utcOverride
     }
     if (this.encodeDatesAsUtc !== undefined) {
       return typeof this.encodeDatesAsUtc === 'function'
@@ -101,14 +122,100 @@ export class TypeRegistry {
     return this.decodeBinary(oid, bytes)
   }
 
+  /**
+   * Returns the decoder for DataRow cells of `oid` in `format`, reading straight from the wire
+   * buffer. Resolved once per OID/format, so per-cell work is a single call.
+   */
+  cellDecoder(oid: number, format: WireFormat): CellDecoder {
+    const key = oid * 2 + format
+    let decoder = this.cellDecoders.get(key)
+    if (decoder === undefined) {
+      decoder = this.resolveCellDecoder(oid, format)
+      if (this.cellDecoders.size < MAX_CACHED_CELL_DECODERS) {
+        this.cellDecoders.set(key, decoder)
+      }
+    }
+    return decoder
+  }
+
+  private resolveCellDecoder(oid: number, format: WireFormat): CellDecoder {
+    // Subclass overrides and runtime-mutable legacy parsers must see every value
+    if (this.decodeField !== TypeRegistry.prototype.decodeField) {
+      return (buf, offset, length) => this.decodeField(oid, format, cellBytes(buf, offset, length))
+    }
+    const custom =
+      this.legacyParsers !== undefined ||
+      this.decodeText !== TypeRegistry.prototype.decodeText ||
+      this.decodeBinary !== TypeRegistry.prototype.decodeBinary
+    if (format === 0) {
+      const decode = this.codecs.get(oid)?.decodeText
+      if (custom)
+        return (buf, offset, length) => this.decodeText(oid, utf8Cell(buf, offset, length))
+      return decode === undefined ? utf8Cell : toTextCellDecoder(decode)
+    }
+    if (custom) {
+      return (buf, offset, length) => this.decodeBinary(oid, cellBytes(buf, offset, length))
+    }
+    const decode = this.codecs.get(oid)?.decodeBinary
+    if (decode === undefined) {
+      return () => {
+        throw new TypeError(`No binary decoder registered for PostgreSQL OID ${oid}`)
+      }
+    }
+    return toBinaryCellDecoder(decode)
+  }
+
   /** Encodes a JS parameter value for Extended Query (`Parse`/`Bind`). */
   encodeParameter(value: unknown, partialCtx: Partial<EncodeContext> = {}): EncodedParameter {
-    const ctx: ResolvedEncodeContext = {
-      preferredFormat: partialCtx.preferredFormat ?? 0,
-      paramTypeOid: partialCtx.paramTypeOid,
-      utcTimestamps: this.shouldEncodeDatesAsUtc(partialCtx),
+    return encodeParameter({
+      codecs: this.codecs,
+      value,
+      ctx: {
+        preferredFormat: partialCtx.preferredFormat ?? 0,
+        paramTypeOid: partialCtx.paramTypeOid,
+        utcTimestamps: this.shouldEncodeDatesAsUtc(partialCtx.utcTimestamps),
+      },
+    })
+  }
+
+  /**
+   * @internal Like `encodeParameter`, but leaves text values as strings for `MessageEncoder.bind()`.
+   */
+  encodeBindParameter(value: unknown, partialCtx: Partial<EncodeContext> = {}): BindParameter {
+    if (this.hasEncodeOverride) {
+      const encoded = this.encodeParameter(value, partialCtx)
+      return { oid: encoded.oid, format: encoded.format, value: encoded.value }
     }
-    return encodeParameter({ codecs: this.codecs, value, ctx })
+    return encodeBindParameter({
+      codecs: this.codecs,
+      value,
+      ctx: {
+        preferredFormat: partialCtx.preferredFormat ?? 0,
+        paramTypeOid: partialCtx.paramTypeOid,
+        utcTimestamps: this.shouldEncodeDatesAsUtc(partialCtx.utcTimestamps),
+      },
+    })
+  }
+
+  /**
+   * @internal Flat-argument version of `encodeBindParameter` avoiding per-parameter context objects.
+   */
+  encodeBindParam(
+    value: unknown,
+    preferredFormat: WireFormat,
+    paramTypeOid: number | undefined
+  ): BindParameter {
+    if (this.hasEncodeOverride) {
+      const encoded = this.encodeParameter(value, { preferredFormat, paramTypeOid })
+      return { oid: encoded.oid, format: encoded.format, value: encoded.value }
+    }
+    return encodeBindValue(
+      this.codecs,
+      value,
+      preferredFormat,
+      paramTypeOid,
+      this.shouldEncodeDatesAsUtc(undefined)
+    )
   }
 
   /** Returns a new `TypeRegistry` extending or overriding codecs cleanly. */
@@ -201,6 +308,6 @@ export function resolveParamOids(
   _values: ReadonlyArray<unknown> | undefined,
   _preferredFormat: WireFormat,
   explicitTypes?: readonly number[]
-): number[] {
-  return explicitTypes ? [...explicitTypes] : []
+): readonly number[] {
+  return explicitTypes ? [...explicitTypes] : EMPTY_OIDS
 }

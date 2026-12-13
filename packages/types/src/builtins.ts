@@ -1,4 +1,4 @@
-import { decodeBinaryArray, decodeTextArray } from './arrays.js'
+import { decodeBinaryArray, decodeTextArray, decodeTextIntArray } from './arrays.js'
 import {
   decodeBoolBinary,
   decodeByteaBinary,
@@ -17,8 +17,11 @@ import {
   decodeOidBinary,
   decodeTextBinary,
   decodeTimestampBinary,
+  decodeUtcDateBinary,
+  decodeUtcTimestampBinary,
   decodeUuidBinary,
 } from './binary-codecs.js'
+import { registerBinaryArrayDecoder } from './cell-decoders.js'
 import { ARRAY_ELEMENT_OID, OID } from './oids.js'
 import {
   decodeBigIntText,
@@ -28,6 +31,7 @@ import {
   decodeIntText,
   decodeJsonText,
   decodeStringText,
+  decodeUtcTimestampText,
   parseDateText,
   parseTimestampText,
 } from './text-codecs.js'
@@ -113,18 +117,20 @@ export function buildBuiltinCodecs(preset: TypePreset, utcTimestamps: boolean): 
     {
       oid: OID.DATE,
       decodeText: (raw) => parseDateText(raw, utcTimestamps),
-      decodeBinary: (bytes) => decodeDateBinary(bytes, utcTimestamps),
+      decodeBinary: utcTimestamps ? decodeUtcDateBinary : (bytes) => decodeDateBinary(bytes, false),
     },
     {
       oid: OID.TIMESTAMP,
-      decodeText: (raw) => parseTimestampText(raw, utcTimestamps),
-      decodeBinary: (bytes) => decodeTimestampBinary(bytes, utcTimestamps),
+      decodeText: utcTimestamps ? decodeUtcTimestampText : (raw) => parseTimestampText(raw, false),
+      decodeBinary: utcTimestamps
+        ? decodeUtcTimestampBinary
+        : (bytes) => decodeTimestampBinary(bytes, false),
     },
     {
       oid: OID.TIMESTAMPTZ,
       // TIMESTAMPTZ always resolves to an exact UTC Date instant
-      decodeText: (raw) => parseTimestampText(raw, true),
-      decodeBinary: (bytes) => decodeTimestampBinary(bytes, true),
+      decodeText: decodeUtcTimestampText,
+      decodeBinary: decodeUtcTimestampBinary,
     },
   ]
 
@@ -149,10 +155,16 @@ export function deriveArrayCodecs(codecMap: Map<number, TypeCodec>): void {
 
     const arrayCodec: TypeCodec = {
       oid: arrayOid,
-      decodeText: (raw) => decodeTextArray(raw, decodeElemText),
+      decodeText:
+        decodeElemText === decodeIntText
+          ? decodeTextIntArray
+          : (raw) => decodeTextArray(raw, decodeElemText),
     }
     if (decodeElemBinary !== undefined) {
-      arrayCodec.decodeBinary = (bytes) => decodeBinaryArray(bytes, decodeElemBinary)
+      arrayCodec.decodeBinary = registerBinaryArrayDecoder(
+        (bytes) => decodeBinaryArray(bytes, decodeElemBinary),
+        decodeElemBinary
+      )
     }
     codecMap.set(arrayOid, arrayCodec)
   }

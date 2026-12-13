@@ -37,6 +37,7 @@ export {
   encodeTimestampBinary,
   encodeUuidBinary,
 } from './binary-codecs.js'
+export type { CellDecoder } from './cell-decoders.js'
 export {
   ARRAY_ELEMENT_OID,
   type BuiltinOid,

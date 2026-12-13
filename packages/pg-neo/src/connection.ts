@@ -21,6 +21,7 @@ import {
 import { Cursor, type CursorOptions } from './cursor.js'
 import { BudgetExceededError, ConnectionError, ProtocolError, QueryAbortedError } from './errors.js'
 import { PreparedStatementCache, type PreparedStatementEntry } from './prepared-cache.js'
+import { RowDecoder } from './row-decoder.js'
 import { checkTargetSessionAttrs } from './session-attrs.js'
 import {
   findUnsupportedClientEncodingInSql,
@@ -30,13 +31,7 @@ import {
 import { type StartupAuthHost, StartupAuthSession } from './startup-auth.js'
 import { QueryStream, type QueryStreamOptions } from './stream.js'
 import { dialEndpoint, sendCancelRequest, type Transport } from './transport.js'
-import {
-  attachCallerStack,
-  encodeQueryParams,
-  materializeBorrowedRow,
-  parseCommandTag,
-  SQLSTATE,
-} from './wire-helpers.js'
+import { attachCallerStack, encodeQueryParams, parseCommandTag, SQLSTATE } from './wire-helpers.js'
 
 export type ConnectionState =
   | 'new'
@@ -150,6 +145,7 @@ interface InternalStep {
   syncsSeen: number
   paramTypes: readonly number[]
   fields: readonly FieldDescription[]
+  rowDecoder?: RowDecoder | undefined
   rows: unknown[]
   rowCount: number | null
   command: string
@@ -247,6 +243,7 @@ export class Connection implements AsyncDisposable {
 
   private readonly queue: QueuedBatch[] = []
   private activeBatch: QueuedBatch | undefined
+  private readonly rowDecoders = new WeakMap<readonly FieldDescription[], RowDecoder>()
   private readonly readyWaiters: Array<(ready: boolean) => void> = []
   private pendingCancels = 0
   private needsCancelSyncBarrier = false
@@ -1263,7 +1260,7 @@ export class Connection implements AsyncDisposable {
   private computeInitialParamOids<T>(
     request: QueryRequest<T>,
     preferredFormat: WireFormat
-  ): number[] {
+  ): readonly number[] {
     const registry = request.typeRegistry ?? this.config.typeRegistry
     return resolveParamOids(registry, request.values, preferredFormat, request.types)
   }
@@ -2135,6 +2132,16 @@ export class Connection implements AsyncDisposable {
     })
   }
 
+  private rowDecoderFor(step: InternalStep): RowDecoder {
+    const registry = step.request.typeRegistry ?? this.config.typeRegistry
+    const rowMode = step.request.rowMode ?? 'object'
+    const cached = this.rowDecoders.get(step.fields)
+    if (cached?.registry === registry && cached.rowMode === rowMode) return cached
+    const decoder = new RowDecoder({ fields: step.fields, registry, rowMode })
+    this.rowDecoders.set(step.fields, decoder)
+    return decoder
+  }
+
   private onBorrowedDataRow(row: BorrowedDataRow): void {
     const batch = this.activeBatch
     if (batch === undefined) return
@@ -2151,11 +2158,13 @@ export class Connection implements AsyncDisposable {
       return
     }
 
-    const registry = step.request.typeRegistry ?? this.config.typeRegistry
-    const rowMode = step.request.rowMode ?? 'object'
-
     try {
-      const materialized = materializeBorrowedRow(row, step.fields, registry, rowMode)
+      let decoder = step.rowDecoder
+      if (decoder?.fields !== step.fields) {
+        decoder = this.rowDecoderFor(step)
+        step.rowDecoder = decoder
+      }
+      const materialized = decoder.decode(row)
       if (step.request.onRow !== undefined) {
         step.request.onRow(materialized)
       } else {

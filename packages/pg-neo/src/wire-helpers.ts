@@ -1,7 +1,4 @@
-import type { BorrowedDataRow, FieldDescription } from '@pg-neo/protocol'
 import type { TypeRegistry, WireFormat } from '@pg-neo/types'
-import type { RowMode } from './connection.js'
-import { assignObjectField } from './row-utils.js'
 
 /** Named PostgreSQL SQLSTATE codes referenced across connection, cursor, and cluster logic. */
 export const SQLSTATE = {
@@ -22,35 +19,73 @@ export function attachCallerStack(err: unknown): void {
   }
 }
 
-/** Parses a PostgreSQL `CommandComplete` tag (e.g. `INSERT 0 3`, `SELECT 10`). */
-export function parseCommandTag(commandTag: string): {
+export interface ParsedCommandTag {
   command: string
   rowCount: number | null
   oid: number | null
-} {
+}
+
+const COMMON_COMMAND_TAGS: Readonly<Record<string, ParsedCommandTag>> = {
+  'SELECT 1': Object.freeze({ command: 'SELECT', rowCount: 1, oid: null }),
+  'SELECT 0': Object.freeze({ command: 'SELECT', rowCount: 0, oid: null }),
+  'INSERT 0 1': Object.freeze({ command: 'INSERT', rowCount: 1, oid: 0 }),
+  BEGIN: Object.freeze({ command: 'BEGIN', rowCount: null, oid: null }),
+  COMMIT: Object.freeze({ command: 'COMMIT', rowCount: null, oid: null }),
+  ROLLBACK: Object.freeze({ command: 'ROLLBACK', rowCount: null, oid: null }),
+}
+
+function parseDigits(str: string, start: number, end: number): number | null {
+  if (start >= end) return null
+  let value = 0
+  for (let i = start; i < end; i++) {
+    const digit = str.charCodeAt(i) - 48 /* '0' */
+    if (digit < 0 || digit > 9) return null
+    value = value * 10 + digit
+  }
+  return value
+}
+
+/** Parses a PostgreSQL `CommandComplete` tag (e.g. `INSERT 0 3`, `SELECT 10`). */
+export function parseCommandTag(commandTag: string): ParsedCommandTag {
   if (!commandTag) {
     return { command: '', rowCount: null, oid: null }
   }
-  const parts = commandTag.split(' ')
-  const command = parts[0] ?? commandTag
-  if (command === 'INSERT' && parts.length === 3) {
-    const oid = Number.parseInt(parts[1]!, 10)
-    const rows = Number.parseInt(parts[2]!, 10)
-    return {
-      command,
-      oid: Number.isFinite(oid) ? oid : null,
-      rowCount: Number.isFinite(rows) ? rows : null,
+  const cached = COMMON_COMMAND_TAGS[commandTag]
+  if (cached !== undefined) {
+    return cached
+  }
+  const firstSpace = commandTag.indexOf(' ')
+  if (firstSpace === -1) {
+    return { command: commandTag, rowCount: null, oid: null }
+  }
+  const command = commandTag.slice(0, firstSpace)
+  const lastSpace = commandTag.lastIndexOf(' ')
+  if (command === 'INSERT' && lastSpace > firstSpace) {
+    const middleSpace = commandTag.indexOf(' ', firstSpace + 1)
+    if (middleSpace === lastSpace) {
+      return {
+        command,
+        oid: parseDigits(commandTag, firstSpace + 1, middleSpace),
+        rowCount: parseDigits(commandTag, lastSpace + 1, commandTag.length),
+      }
     }
   }
-  if (parts.length >= 2) {
-    const trailing = parts[parts.length - 1]!
-    const parsed = Number.parseInt(trailing, 10)
-    if (Number.isFinite(parsed) && String(parsed) === trailing) {
-      return { command, rowCount: parsed, oid: null }
-    }
+  return {
+    command,
+    rowCount: parseDigits(commandTag, lastSpace + 1, commandTag.length),
+    oid: null,
   }
-  return { command, rowCount: null, oid: null }
 }
+
+export const EMPTY_WIRE_FORMATS: readonly WireFormat[] = Object.freeze([])
+export const EMPTY_PARAM_VALUES: ReadonlyArray<Uint8Array | string | null> = Object.freeze([])
+export const EMPTY_ENCODED_PARAMS: {
+  paramFormats: readonly WireFormat[]
+  paramValues: ReadonlyArray<Uint8Array | string | null>
+} = Object.freeze({
+  paramFormats: EMPTY_WIRE_FORMATS,
+  paramValues: EMPTY_PARAM_VALUES,
+})
 
 /** Encodes query parameters into monomorphic format/value arrays using known or inferred OIDs. */
 export function encodeQueryParams(
@@ -59,8 +94,14 @@ export function encodeQueryParams(
   knownOids: readonly number[],
   fallbackOids: readonly number[],
   binaryMode: boolean
-): { paramFormats: WireFormat[]; paramValues: Array<Uint8Array | string | null> } {
+): {
+  paramFormats: readonly WireFormat[]
+  paramValues: ReadonlyArray<Uint8Array | string | null>
+} {
   const len = values.length
+  if (len === 0) {
+    return EMPTY_ENCODED_PARAMS
+  }
   const paramFormats: WireFormat[] = new Array(len)
   const paramValues: Array<Uint8Array | string | null> = new Array(len)
 
@@ -73,67 +114,14 @@ export function encodeQueryParams(
         : fallback !== undefined && fallback !== 0
           ? fallback
           : undefined
-    const encoded = registry.encodeParameter(values[i], {
-      preferredFormat: binaryMode && resolvedOid !== undefined ? 1 : 0,
-      paramTypeOid: resolvedOid,
-    })
+    const encoded = registry.encodeBindParam(
+      values[i],
+      binaryMode && resolvedOid !== undefined ? 1 : 0,
+      resolvedOid
+    )
     paramFormats[i] = encoded.format
     paramValues[i] = encoded.value
   }
 
   return { paramFormats, paramValues }
-}
-
-/**
- * Decodes a zero-copy `BorrowedDataRow` frame synchronously into an array or plain object.
- * Kept allocation-lean on the hot path with zero per-row closures.
- */
-export function materializeBorrowedRow(
-  row: BorrowedDataRow,
-  fields: readonly FieldDescription[],
-  registry: TypeRegistry,
-  rowMode: RowMode,
-  resultFormats?: readonly WireFormat[],
-  clampToFields = false
-): unknown {
-  const colCount = clampToFields ? Math.min(row.fieldCount, fields.length) : row.fieldCount
-  const singleResultFormat =
-    resultFormats !== undefined && resultFormats.length === 1 ? resultFormats[0]! : undefined
-
-  if (rowMode === 'array') {
-    const arr = new Array<unknown>(colCount)
-    for (let i = 0; i < colCount; i++) {
-      const bytes = row.getFieldBytes(i)
-      if (bytes === null) {
-        arr[i] = null
-        continue
-      }
-      const field = fields[i]
-      if (field === undefined) {
-        arr[i] = row.getFieldUtf8(i)
-        continue
-      }
-      const fmt = singleResultFormat ?? resultFormats?.[i] ?? field.format
-      arr[i] = registry.decodeField(field.dataTypeID, fmt, bytes)
-    }
-    return arr
-  }
-
-  const obj: Record<string, unknown> = {}
-  for (let i = 0; i < colCount; i++) {
-    const field = fields[i]
-    const colName = field?.name ?? `column_${i}`
-    const bytes = row.getFieldBytes(i)
-    if (bytes === null) {
-      assignObjectField(obj, colName, null)
-      continue
-    }
-    if (field === undefined) {
-      assignObjectField(obj, colName, row.getFieldUtf8(i))
-      continue
-    }
-    const fmt = singleResultFormat ?? resultFormats?.[i] ?? field.format
-    assignObjectField(obj, colName, registry.decodeField(field.dataTypeID, fmt, bytes))
-  }
-  return obj
 }

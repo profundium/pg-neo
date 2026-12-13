@@ -174,10 +174,12 @@ export class Query<R = Record<string, unknown>> extends EventEmitter implements 
 
     for (let i = 0; i < values.length; i++) {
       const knownOid = cachedParamTypes?.[i]
-      const encoded = registry.encodeParameter(values[i], {
-        preferredFormat: binaryMode && knownOid !== undefined && knownOid !== 0 ? 1 : 0,
-        paramTypeOid: knownOid !== undefined && knownOid !== 0 ? knownOid : undefined,
-      })
+      const resolvedOid = knownOid !== undefined && knownOid !== 0 ? knownOid : undefined
+      const encoded = registry.encodeBindParam(
+        values[i],
+        binaryMode && resolvedOid !== undefined ? 1 : 0,
+        resolvedOid
+      )
       paramFormats[i] = encoded.format
       encodedValues[i] = encoded.value
     }

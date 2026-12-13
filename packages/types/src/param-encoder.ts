@@ -9,6 +9,7 @@ import {
   encodeInt8Binary,
   encodeJsonBinary,
   encodeJsonbBinary,
+  encodeJsonText,
   encodeNumericBinary,
   encodeOidBinary,
   encodeTimestampBinary,
@@ -17,24 +18,19 @@ import {
 } from './binary-codecs.js'
 import { ARRAY_ELEMENT_OID, ELEMENT_ARRAY_OID, OID } from './oids.js'
 import { formatByteaText, formatDateText, formatPgArrayText } from './text-codecs.js'
-import type { EncodeContext, EncodedParameter, TypeCodec } from './types.js'
+import type { EncodeContext, EncodedParameter, TypeCodec, WireFormat } from './types.js'
 
 export type ResolvedEncodeContext = EncodeContext & { utcTimestamps: boolean }
+
+export interface BindParameter {
+  oid: number
+  format: WireFormat
+  value: Uint8Array | string | null
+}
 
 interface ParameterInput {
   codecs: ReadonlyMap<number, TypeCodec>
   value: unknown
-  ctx: ResolvedEncodeContext
-}
-
-interface ArrayInput {
-  codecs: ReadonlyMap<number, TypeCodec>
-  value: ReadonlyArray<unknown>
-  ctx: ResolvedEncodeContext
-}
-
-interface ScalarInput<T> {
-  value: T
   ctx: ResolvedEncodeContext
 }
 
@@ -73,9 +69,19 @@ function inferArrayElementOid(arr: ReadonlyArray<unknown>): number {
   return OID.TEXT
 }
 
-export function encodeParameter({ codecs, value, ctx }: ParameterInput): EncodedParameter {
+/**
+ * Encodes a parameter for `MessageEncoder.bind()`, leaving text values as JS strings so the
+ * protocol encoder writes UTF-8 straight into the wire slab without an intermediate `Uint8Array`.
+ */
+export function encodeBindValue(
+  codecs: ReadonlyMap<number, TypeCodec>,
+  value: unknown,
+  preferredFormat: WireFormat,
+  paramTypeOid: number | undefined,
+  utcTimestamps: boolean
+): BindParameter {
   if (value === null || value === undefined) {
-    return { oid: ctx.paramTypeOid ?? 0, format: 0, value: null }
+    return { oid: paramTypeOid ?? 0, format: 0, value: null }
   }
 
   if (
@@ -88,59 +94,57 @@ export function encodeParameter({ codecs, value, ctx }: ParameterInput): Encoded
         toPostgres: (prepare: (v: unknown) => unknown) => unknown
       }
     ).toPostgres((inner) => inner)
-    return encodeParameter({ codecs, value: customVal, ctx })
+    return encodeBindValue(codecs, customVal, preferredFormat, paramTypeOid, utcTimestamps)
   }
 
-  if (ctx.paramTypeOid !== undefined) {
-    const customCodec = codecs.get(ctx.paramTypeOid)
+  if (paramTypeOid !== undefined) {
+    const customCodec = codecs.get(paramTypeOid)
     if (customCodec?.encode !== undefined) {
-      return customCodec.encode(value, ctx)
+      return customCodec.encode(value, { preferredFormat, paramTypeOid, utcTimestamps })
     }
   }
 
-  const useBinary = ctx.preferredFormat === 1
+  const useBinary = preferredFormat === 1
 
-  if (value instanceof Uint8Array) {
-    const oid = ctx.paramTypeOid ?? OID.BYTEA
-    return useBinary
-      ? { oid, format: 1, value }
-      : { oid, format: 0, value: encodeUtf8(formatByteaText(value)) }
-  }
-
-  if (typeof value === 'boolean') {
-    const oid = ctx.paramTypeOid ?? OID.BOOL
-    if (useBinary && (ctx.paramTypeOid === undefined || ctx.paramTypeOid === OID.BOOL)) {
-      return { oid, format: 1, value: encodeBoolBinary(value) }
-    }
-    return { oid, format: 0, value: encodeUtf8(value ? 'true' : 'false') }
+  if (typeof value === 'string') {
+    return encodeStringValue(value, preferredFormat, paramTypeOid)
   }
 
   if (typeof value === 'number') {
-    return encodeNumber({ value, ctx })
+    return encodeNumberValue(value, preferredFormat, paramTypeOid)
+  }
+
+  if (typeof value === 'boolean') {
+    const oid = paramTypeOid ?? OID.BOOL
+    if (useBinary && (paramTypeOid === undefined || paramTypeOid === OID.BOOL)) {
+      return { oid, format: 1, value: encodeBoolBinary(value) }
+    }
+    return { oid, format: 0, value: value ? 'true' : 'false' }
+  }
+
+  if (value instanceof Uint8Array) {
+    const oid = paramTypeOid ?? OID.BYTEA
+    return useBinary ? { oid, format: 1, value } : { oid, format: 0, value: formatByteaText(value) }
   }
 
   if (typeof value === 'bigint') {
     const fitsInt64 = value >= -9223372036854775808n && value <= 9223372036854775807n
-    const oid = ctx.paramTypeOid ?? (fitsInt64 ? OID.INT8 : OID.NUMERIC)
+    const oid = paramTypeOid ?? (fitsInt64 ? OID.INT8 : OID.NUMERIC)
     if (useBinary && oid === OID.INT8 && fitsInt64) {
       return { oid, format: 1, value: encodeInt8Binary(value) }
     }
     if (useBinary && oid === OID.NUMERIC) {
       return { oid, format: 1, value: encodeNumericBinary(value) }
     }
-    return { oid, format: 0, value: encodeUtf8(value.toString()) }
+    return { oid, format: 0, value: value.toString() }
   }
 
   if (value instanceof Date) {
-    return encodeDate({ value, ctx })
+    return encodeDateValue(value, preferredFormat, paramTypeOid, utcTimestamps)
   }
 
   if (Array.isArray(value)) {
-    return encodeArray({ codecs, value, ctx })
-  }
-
-  if (typeof value === 'string') {
-    return encodeString({ value, ctx })
+    return encodeArrayValue(codecs, value, preferredFormat, paramTypeOid, utcTimestamps)
   }
 
   if (typeof value === 'symbol' || typeof value === 'function') {
@@ -148,27 +152,47 @@ export function encodeParameter({ codecs, value, ctx }: ParameterInput): Encoded
   }
 
   // Plain objects serialize as JSON
-  const oid = ctx.paramTypeOid ?? 0
+  const oid = paramTypeOid ?? 0
   if (useBinary && oid === OID.JSONB) {
     return { oid, format: 1, value: encodeJsonbBinary(value) }
   }
   if (useBinary && oid === OID.JSON) {
     return { oid, format: 1, value: encodeJsonBinary(value) }
   }
-  return { oid, format: 0, value: encodeUtf8(JSON.stringify(value)) }
+  return { oid, format: 0, value: encodeJsonText(value) }
 }
 
-function encodeNumber({ value, ctx }: ScalarInput<number>): EncodedParameter {
-  const useBinary = ctx.preferredFormat === 1
+export function encodeParameter({ codecs, value, ctx }: ParameterInput): EncodedParameter {
+  const bound = encodeBindValue(
+    codecs,
+    value,
+    ctx.preferredFormat,
+    ctx.paramTypeOid,
+    ctx.utcTimestamps
+  )
+  return typeof bound.value === 'string'
+    ? { oid: bound.oid, format: bound.format, value: encodeUtf8(bound.value) }
+    : (bound as EncodedParameter)
+}
+
+export function encodeBindParameter({ codecs, value, ctx }: ParameterInput): BindParameter {
+  return encodeBindValue(codecs, value, ctx.preferredFormat, ctx.paramTypeOid, ctx.utcTimestamps)
+}
+
+function encodeNumberValue(
+  value: number,
+  preferredFormat: WireFormat,
+  paramTypeOid: number | undefined
+): BindParameter {
   const inferredOid =
-    ctx.paramTypeOid ??
+    paramTypeOid ??
     (Number.isInteger(value) && value >= INT4_MIN && value <= INT4_MAX
       ? OID.INT4
       : Number.isSafeInteger(value)
         ? OID.INT8
         : OID.FLOAT8)
 
-  if (useBinary) {
+  if (preferredFormat === 1) {
     switch (inferredOid) {
       case OID.INT2:
         if (Number.isInteger(value) && value >= INT2_MIN && value <= INT2_MAX) {
@@ -191,58 +215,45 @@ function encodeNumber({ value, ctx }: ScalarInput<number>): EncodedParameter {
         }
         break
       case OID.FLOAT4:
-        return {
-          oid: OID.FLOAT4,
-          format: 1,
-          value: encodeFloat4Binary(value),
-        }
+        return { oid: OID.FLOAT4, format: 1, value: encodeFloat4Binary(value) }
       case OID.FLOAT8:
-        return {
-          oid: OID.FLOAT8,
-          format: 1,
-          value: encodeFloat8Binary(value),
-        }
+        return { oid: OID.FLOAT8, format: 1, value: encodeFloat8Binary(value) }
       case OID.NUMERIC:
-        return {
-          oid: OID.NUMERIC,
-          format: 1,
-          value: encodeNumericBinary(value),
-        }
+        return { oid: OID.NUMERIC, format: 1, value: encodeNumericBinary(value) }
     }
   }
 
-  const text = Number.isNaN(value) ? 'NaN' : String(value)
-  return { oid: inferredOid, format: 0, value: encodeUtf8(text) }
+  return { oid: inferredOid, format: 0, value: Number.isNaN(value) ? 'NaN' : String(value) }
 }
 
-function encodeDate({ value, ctx }: ScalarInput<Date>): EncodedParameter {
-  const oid = ctx.paramTypeOid ?? OID.TIMESTAMPTZ
-  const { utcTimestamps } = ctx
-  if (ctx.preferredFormat === 1) {
+function encodeDateValue(
+  value: Date,
+  preferredFormat: WireFormat,
+  paramTypeOid: number | undefined,
+  utcTimestamps: boolean
+): BindParameter {
+  const oid = paramTypeOid ?? OID.TIMESTAMPTZ
+  if (preferredFormat === 1) {
     if (oid === OID.DATE) {
       return { oid, format: 1, value: encodeDateBinary(value, utcTimestamps) }
     }
     if (oid === OID.TIMESTAMP) {
-      return {
-        oid,
-        format: 1,
-        value: encodeTimestampBinary(value, utcTimestamps),
-      }
+      return { oid, format: 1, value: encodeTimestampBinary(value, utcTimestamps) }
     }
     if (oid === OID.TIMESTAMPTZ) {
       return { oid, format: 1, value: encodeTimestampBinary(value, true) }
     }
   }
-  return {
-    oid,
-    format: 0,
-    value: encodeUtf8(formatDateText(value, utcTimestamps)),
-  }
+  return { oid, format: 0, value: formatDateText(value, utcTimestamps) }
 }
 
-function encodeString({ value, ctx }: ScalarInput<string>): EncodedParameter {
-  const oid = ctx.paramTypeOid ?? 0
-  if (ctx.preferredFormat === 1 && oid !== 0) {
+function encodeStringValue(
+  value: string,
+  preferredFormat: WireFormat,
+  paramTypeOid: number | undefined
+): BindParameter {
+  const oid = paramTypeOid ?? 0
+  if (preferredFormat === 1 && oid !== 0) {
     switch (oid) {
       case OID.TEXT:
       case OID.VARCHAR:
@@ -250,32 +261,37 @@ function encodeString({ value, ctx }: ScalarInput<string>): EncodedParameter {
       case OID.NAME:
       case OID.CHAR:
       case OID.XML:
-        return { oid, format: 1, value: encodeUtf8(value) }
+      case OID.JSON:
+        return { oid, format: 1, value }
       case OID.UUID:
         return { oid, format: 1, value: encodeUuidBinary(value) }
       case OID.NUMERIC:
         return { oid, format: 1, value: encodeNumericBinary(value) }
       case OID.INT8:
         return { oid, format: 1, value: encodeInt8Binary(value) }
-      case OID.JSON:
-        return { oid, format: 1, value: encodeUtf8(value) }
       case OID.JSONB:
         return { oid, format: 1, value: prefixJsonbVersionByte(encodeUtf8(value)) }
     }
   }
-  return { oid, format: 0, value: encodeUtf8(value) }
+  return { oid, format: 0, value }
 }
 
-function encodeArray({ codecs, value: arr, ctx }: ArrayInput): EncodedParameter {
+function encodeArrayValue(
+  codecs: ReadonlyMap<number, TypeCodec>,
+  arr: ReadonlyArray<unknown>,
+  preferredFormat: WireFormat,
+  paramTypeOid: number | undefined,
+  utcTimestamps: boolean
+): BindParameter {
   let elemOid: number
   let arrayOid: number
-  if (ctx.paramTypeOid !== undefined && ctx.paramTypeOid !== 0) {
-    const mappedElem = ARRAY_ELEMENT_OID.get(ctx.paramTypeOid)
+  if (paramTypeOid !== undefined && paramTypeOid !== 0) {
+    const mappedElem = ARRAY_ELEMENT_OID.get(paramTypeOid)
     if (mappedElem !== undefined) {
-      arrayOid = ctx.paramTypeOid
+      arrayOid = paramTypeOid
       elemOid = mappedElem
     } else {
-      elemOid = ctx.paramTypeOid
+      elemOid = paramTypeOid
       arrayOid = ELEMENT_ARRAY_OID.get(elemOid) ?? 0
     }
   } else {
@@ -283,21 +299,18 @@ function encodeArray({ codecs, value: arr, ctx }: ArrayInput): EncodedParameter 
     arrayOid = ELEMENT_ARRAY_OID.get(elemOid) ?? 0
   }
 
-  if (ctx.preferredFormat === 1 && arrayOid !== 0 && elemOid !== 0) {
+  if (preferredFormat === 1 && arrayOid !== 0 && elemOid !== 0) {
     let canBinary = true
+    const ctx: ResolvedEncodeContext = { preferredFormat: 1, paramTypeOid: elemOid, utcTimestamps }
     const elemBinary = encodeBinaryArray(
       arr,
       elemOid,
       (item) => {
-        const encoded = encodeParameter({
-          codecs,
-          value: item,
-          ctx: { ...ctx, preferredFormat: 1, paramTypeOid: elemOid },
-        })
+        const encoded = encodeBindValue(codecs, item, 1, elemOid, utcTimestamps)
         if (encoded.format !== 1) {
           canBinary = false
         }
-        return encoded.value
+        return typeof encoded.value === 'string' ? encodeUtf8(encoded.value) : encoded.value
       },
       ctx
     )
@@ -306,9 +319,5 @@ function encodeArray({ codecs, value: arr, ctx }: ArrayInput): EncodedParameter 
     }
   }
 
-  return {
-    oid: arrayOid,
-    format: 0,
-    value: encodeUtf8(formatPgArrayText(arr, ctx.utcTimestamps)),
-  }
+  return { oid: arrayOid, format: 0, value: formatPgArrayText(arr, utcTimestamps) }
 }
