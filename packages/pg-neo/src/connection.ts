@@ -34,9 +34,64 @@ import { dialEndpoint, sendCancelRequest, type Transport } from './transport.js'
 import { attachCallerStack, encodeQueryParams, parseCommandTag, SQLSTATE } from './wire-helpers.js'
 
 const EMPTY_PARAM_VALUES: readonly unknown[] = []
-const COPY_STATEMENT_RE = /^\s*copy\b/i
+const EMPTY_PARAM_OIDS: readonly number[] = Object.freeze([])
 const NOOP_RESOLVE = () => {}
 const NOOP_REJECT = () => {}
+
+function isPipelinableSql(sql: string): boolean {
+  let pos = 0
+  const len = sql.length
+  while (pos < len) {
+    const ch = sql.charCodeAt(pos)
+    if (ch <= 32) {
+      pos++
+      continue
+    }
+    if (ch === 45 /* '-' */ && sql.charCodeAt(pos + 1) === 45) {
+      const nl = sql.indexOf('\n', pos + 2)
+      pos = nl === -1 ? len : nl + 1
+      continue
+    }
+    if (ch === 47 /* '/' */ && sql.charCodeAt(pos + 1) === 42 /* '*' */) {
+      let depth = 1
+      pos += 2
+      while (pos < len && depth > 0) {
+        const c = sql.charCodeAt(pos)
+        if (c === 47 && sql.charCodeAt(pos + 1) === 42) {
+          depth++
+          pos += 2
+        } else if (c === 42 && sql.charCodeAt(pos + 1) === 47) {
+          depth--
+          pos += 2
+        } else {
+          pos++
+        }
+      }
+      if (depth > 0) return false
+      continue
+    }
+    break
+  }
+  if (pos >= len) return false
+  if (
+    pos + 4 <= len &&
+    (sql.charCodeAt(pos) | 32) === 99 &&
+    (sql.charCodeAt(pos + 1) | 32) === 111 &&
+    (sql.charCodeAt(pos + 2) | 32) === 112 &&
+    (sql.charCodeAt(pos + 3) | 32) === 121
+  ) {
+    if (pos + 4 === len) return false
+    const next = sql.charCodeAt(pos + 4)
+    const isIdent =
+      (next >= 65 && next <= 90) ||
+      (next >= 97 && next <= 122) ||
+      (next >= 48 && next <= 57) ||
+      next === 95 ||
+      next === 36
+    if (!isIdent) return false
+  }
+  return true
+}
 
 export type ConnectionState =
   | 'new'
@@ -160,6 +215,7 @@ interface InternalStep {
   error?: Error | undefined
   pendingResult?: QueryResult<unknown> | undefined
   settledTxStatus?: TransactionStatus | undefined
+  settledTxBoundary?: number | undefined
   completed: boolean
   settled?: boolean | undefined
   resolve: (result: QueryResult<unknown>) => void
@@ -329,6 +385,7 @@ export class Connection implements AsyncDisposable {
   private readonly readyWaiters: Array<(ready: boolean) => void> = []
   private pendingCancels = 0
   private needsCancelSyncBarrier = false
+  private txBoundaryCount = 0
   private writeBlocked = false
   private writeCorked = false
   private readonly flushCork = (): void => {
@@ -1068,6 +1125,7 @@ export class Connection implements AsyncDisposable {
     this.pendingCloseStatements.length = 0
     this.inflight.length = 0
     this.queue.length = 0
+    this.txBoundaryCount = 0
     this.writeBlocked = false
     this.writeCorked = false
     this._state = 'connecting'
@@ -1141,20 +1199,34 @@ export class Connection implements AsyncDisposable {
         step !== undefined &&
         step.settledTxStatus === 'I'
       ) {
-        if (err.code === SQLSTATE.CACHED_PLAN_CHANGED) {
-          this.invalidateMatchingCache(stepRequest)
-          return this.executeSingleWithRetry(stepRequest, 1)
-        }
-        // PgBouncer transaction-pooling auto-prepared statement mismatch
-        if (
+        const isPlanChanged = err.code === SQLSTATE.CACHED_PLAN_CHANGED
+        const isAutoPrepareMismatch =
           !stepRequest.name &&
           step.usedAutoPrepare === true &&
           (err.code === SQLSTATE.INVALID_SQL_STATEMENT ||
             err.code === SQLSTATE.DUPLICATE_PREPARED_STATEMENT)
-        ) {
-          this.autoPrepareDisabledForSession = true
-          this.preparedCache.clear()
-          return this.executeSingleWithRetry({ ...stepRequest, prepare: false }, 1)
+        if (isPlanChanged || isAutoPrepareMismatch) {
+          if (isPlanChanged) {
+            this.invalidateMatchingCache(stepRequest)
+          } else {
+            this.autoPrepareDisabledForSession = true
+            this.preparedCache.clear()
+          }
+          while (this._state === 'busy') {
+            const ready = await this.waitForReady(0)
+            if (!ready) break
+          }
+          if (
+            this._state !== 'ready' ||
+            this._txStatus !== 'I' ||
+            this.txBoundaryCount !== step.settledTxBoundary
+          ) {
+            throw err
+          }
+          return this.executeSingleWithRetry(
+            isPlanChanged ? stepRequest : { ...stepRequest, prepare: false },
+            1
+          )
         }
       }
       throw err
@@ -1272,7 +1344,8 @@ export class Connection implements AsyncDisposable {
         stepRequest.signal === undefined &&
         !hasTimeout &&
         step.mode === 'extended' &&
-        !COPY_STATEMENT_RE.test(step.request.text),
+        stepRequest.hasExplicitText &&
+        isPipelinableSql(step.request.text),
     }
 
     const resultPromise = new Promise<QueryResult<T>>((resolve, reject) => {
@@ -1397,6 +1470,9 @@ export class Connection implements AsyncDisposable {
     stepRequest: StepRequest,
     preferredFormat: WireFormat
   ): readonly number[] {
+    if (!stepRequest.types) {
+      return EMPTY_PARAM_OIDS
+    }
     const registry = stepRequest.typeRegistry ?? this.config.typeRegistry
     return resolveParamOids(registry, stepRequest.values, preferredFormat, stepRequest.types)
   }
@@ -1586,6 +1662,7 @@ export class Connection implements AsyncDisposable {
     while (
       this.activeBatch !== undefined &&
       this.activeBatch.pipelinable === true &&
+      this.activeBatch.cancelSent !== true &&
       this.pendingCancels === 0 &&
       !this.needsCancelSyncBarrier &&
       !this.writeBlocked &&
@@ -1936,6 +2013,9 @@ export class Connection implements AsyncDisposable {
       }
       if (msg.kind === 'ReadyForQuery') {
         this._txStatus = msg.status
+        if (msg.status !== 'I') {
+          this.txBoundaryCount++
+        }
       }
       if (batch.rawHandler && batch.rawController) {
         batch.rawHandler.onMessage(msg, batch.rawController)
@@ -2170,6 +2250,12 @@ export class Connection implements AsyncDisposable {
       step.error = err
       step.completed = true
       step.cleanupAbort?.()
+    } else if (step === undefined && batch.currentStepIndex > 0) {
+      const prev = batch.steps[batch.currentStepIndex - 1]
+      if (prev && !prev.settled) {
+        prev.error = err
+        prev.cleanupAbort?.()
+      }
     }
     batch.currentStepIndex++
   }
@@ -2180,6 +2266,9 @@ export class Connection implements AsyncDisposable {
     status: TransactionStatus
   ): void {
     this._txStatus = status
+    if (status !== 'I') {
+      this.txBoundaryCount++
+    }
     if (batch.kind === 'sync-barrier') {
       if (batch.cancelSent && !batch.sawCancelError) {
         this.needsCancelSyncBarrier = true
@@ -2212,6 +2301,7 @@ export class Connection implements AsyncDisposable {
           readyStep.completed = true
           readyStep.settled = true
           readyStep.settledTxStatus = status
+          readyStep.settledTxBoundary = this.txBoundaryCount
           readyStep.cleanupAbort?.()
           this.settleStepOutcome(readyStep, missingQueryCompletion())
         }
@@ -2236,6 +2326,7 @@ export class Connection implements AsyncDisposable {
         s.completed = true
         s.settled = true
         s.settledTxStatus = status
+        s.settledTxBoundary = this.txBoundaryCount
         s.cleanupAbort?.()
         this.settleStepOutcome(s, fallbackErr)
       }

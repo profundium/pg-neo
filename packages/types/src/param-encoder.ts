@@ -175,10 +175,6 @@ export function encodeParameter({ codecs, value, ctx }: ParameterInput): Encoded
     : (bound as EncodedParameter)
 }
 
-export function encodeBindParameter({ codecs, value, ctx }: ParameterInput): BindParameter {
-  return encodeBindValue(codecs, value, ctx.preferredFormat, ctx.paramTypeOid, ctx.utcTimestamps)
-}
-
 function encodeNumberValue(
   value: number,
   preferredFormat: WireFormat,

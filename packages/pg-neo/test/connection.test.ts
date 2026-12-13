@@ -753,6 +753,10 @@ describe('Connection implicit pipelining and protocol safety regressions', () =>
       let startupDone = false
       sock.on('data', (chunk: Buffer) => {
         buf = Buffer.concat([buf, chunk])
+        if (!startupDone && buf.byteLength >= 16 && buf.readInt32BE(4) === 80877102) {
+          sock.end()
+          return
+        }
         const wasStartup = startupDone
         const parsed = parseFrontendFrames(buf, startupDone)
         buf = Buffer.from(parsed.rest)
@@ -1222,5 +1226,297 @@ describe('Connection implicit pipelining and protocol safety regressions', () =>
     expect(r2).toMatchObject({ command: '', rowCount: 0, rows: [] })
     // Second empty query reused the prepared statement cache without sending another Parse
     expect(server.messages.filter((m) => m.tag === 'P')).toHaveLength(1)
+  })
+
+  it('does not replay pipelined 26000 retries across a subsequent BEGIN transaction boundary', async () => {
+    let parseCount = 0
+    let syncsSeen = 0
+    const { port } = await startRawMockServer((sock, frames) => {
+      for (const f of frames) {
+        if (f.tag === FrontendTag.Parse) parseCount++
+        if (f.tag === FrontendTag.Sync) {
+          syncsSeen++
+          if (syncsSeen <= 2) {
+            sock.write(
+              Buffer.concat([
+                makeEmptyPacket(BackendTag.ParseComplete),
+                makePacket(BackendTag.ParameterDescription, Buffer.alloc(2)),
+                makeEmptyPacket(BackendTag.NoData),
+                encodeErrorResponse({
+                  code: '26000',
+                  message: 'prepared statement "s" does not exist',
+                }),
+                makePacket(BackendTag.ReadyForQuery, Buffer.from('I')),
+              ])
+            )
+          } else if (syncsSeen === 3) {
+            sock.write(
+              Buffer.concat([
+                makeEmptyPacket(BackendTag.ParseComplete),
+                makePacket(BackendTag.ParameterDescription, Buffer.alloc(2)),
+                makeEmptyPacket(BackendTag.NoData),
+                makeEmptyPacket(BackendTag.BindComplete),
+                makePacket(BackendTag.CommandComplete, Buffer.from('BEGIN\0')),
+                makePacket(BackendTag.ReadyForQuery, Buffer.from('T')),
+              ])
+            )
+          }
+        }
+      }
+    })
+
+    const conn = await Connection.connect({
+      host: '127.0.0.1',
+      port,
+      user: 'alice',
+      database: 'mydb',
+      sslmode: 'disable',
+    })
+    cleanups.push(() => conn.close().catch(() => {}))
+
+    const [ins1, ins2, beginRes] = await Promise.allSettled([
+      conn.query('INSERT INTO items VALUES (1)'),
+      conn.query('INSERT INTO items VALUES (2)'),
+      conn.query('BEGIN'),
+    ])
+
+    expect(beginRes).toMatchObject({ status: 'fulfilled', value: { command: 'BEGIN' } })
+    for (const r of [ins1, ins2]) {
+      expect(r.status).toBe('rejected')
+      if (r.status === 'rejected') {
+        expect(r.reason).toBeInstanceOf(DatabaseError)
+        expect((r.reason as DatabaseError).code).toBe('26000')
+      }
+    }
+    expect(syncsSeen).toBe(3)
+    expect(parseCount).toBe(3)
+    expect(conn.txStatus).toBe('T')
+  })
+
+  it('treats SQL-commented COPY and named-only queries as non-pipelined barriers', async () => {
+    for (const copySql of [
+      '/* trace */ COPY items FROM STDIN',
+      '-- leading note\n/* nested /* block */ */ COPY items FROM STDIN',
+    ]) {
+      const seenTags: number[] = []
+      let inCopy = false
+      let inError = false
+      const { port } = await startRawMockServer((sock, frames) => {
+        for (const f of frames) {
+          seenTags.push(f.tag)
+          if (inCopy) {
+            if (f.tag === FrontendTag.CopyFail) {
+              inCopy = false
+              inError = true
+              sock.write(
+                encodeErrorResponse({ code: '57014', message: 'COPY FROM STDIN is not supported' })
+              )
+            }
+            continue
+          }
+          if (f.tag === FrontendTag.Sync) {
+            inError = false
+            sock.write(makePacket(BackendTag.ReadyForQuery, Buffer.from('I')))
+            continue
+          }
+          if (inError) continue
+          if (f.tag === FrontendTag.Execute) {
+            if (seenTags.filter((t) => t === FrontendTag.Execute).length === 1) {
+              inCopy = true
+              sock.write(
+                Buffer.concat([
+                  makeEmptyPacket(BackendTag.ParseComplete),
+                  makePacket(BackendTag.ParameterDescription, Buffer.alloc(2)),
+                  makeEmptyPacket(BackendTag.NoData),
+                  makeEmptyPacket(BackendTag.BindComplete),
+                  makePacket(BackendTag.CopyInResponse, Buffer.from([0, 0, 0])),
+                ])
+              )
+            } else {
+              sock.write(
+                Buffer.concat([
+                  makeEmptyPacket(BackendTag.ParseComplete),
+                  makePacket(BackendTag.ParameterDescription, Buffer.alloc(2)),
+                  encodeSimpleFieldRowDesc('v'),
+                  makeEmptyPacket(BackendTag.BindComplete),
+                  encodeTextDataRow(['7']),
+                  makePacket(BackendTag.CommandComplete, Buffer.from('SELECT 1\0')),
+                ])
+              )
+            }
+          }
+        }
+      })
+
+      const conn = await Connection.connect({
+        host: '127.0.0.1',
+        port,
+        user: 'alice',
+        database: 'mydb',
+        sslmode: 'disable',
+      })
+      cleanups.push(() => conn.close().catch(() => {}))
+
+      const [copyRes, selRes] = await Promise.allSettled([
+        conn.query(copySql),
+        conn.query<{ v: number }>('SELECT 7'),
+      ])
+      expect(copyRes.status).toBe('rejected')
+      if (copyRes.status === 'rejected') {
+        expect((copyRes.reason as DatabaseError).code).toBe('57014')
+      }
+      expect(selRes).toMatchObject({ status: 'fulfilled', value: { rows: [{ v: 7 }] } })
+      const copyFailIdx = seenTags.indexOf(FrontendTag.CopyFail)
+      expect(copyFailIdx).toBeGreaterThan(-1)
+      expect(seenTags[copyFailIdx + 1]).toBe(FrontendTag.Sync)
+    }
+
+    // Named-only request (no text) stays non-pipelinable behind an active query
+    const seenOps: string[] = []
+    let activeSock: net.Socket | undefined
+    const { port } = await startRawMockServer((sock, frames) => {
+      activeSock = sock
+      for (const f of frames) {
+        if (f.tag === FrontendTag.Bind) {
+          seenOps.push('bind')
+        }
+      }
+    })
+    const conn = await Connection.connect({
+      host: '127.0.0.1',
+      port,
+      user: 'alice',
+      database: 'mydb',
+      sslmode: 'disable',
+    })
+    cleanups.push(() => conn.close().catch(() => {}))
+
+    const q1 = conn.query({ text: 'SELECT 1', name: 'named_q1' })
+    await vi.waitFor(() => expect(seenOps).toHaveLength(1))
+    const q2 = conn.query({ name: 'named_q1' })
+    await new Promise((r) => setTimeout(r, 15))
+    expect(seenOps).toHaveLength(1)
+    activeSock!.write(
+      Buffer.concat([
+        makeEmptyPacket(BackendTag.ParseComplete),
+        makePacket(BackendTag.ParameterDescription, Buffer.alloc(2)),
+        encodeSimpleFieldRowDesc('v'),
+        makeEmptyPacket(BackendTag.BindComplete),
+        encodeTextDataRow(['1']),
+        makePacket(BackendTag.CommandComplete, Buffer.from('SELECT 1\0')),
+        makePacket(BackendTag.ReadyForQuery, Buffer.from('I')),
+      ])
+    )
+    await q1
+    await vi.waitFor(() => expect(seenOps).toHaveLength(2))
+    activeSock!.write(
+      Buffer.concat([
+        makePacket(BackendTag.ParameterDescription, Buffer.alloc(2)),
+        encodeSimpleFieldRowDesc('v'),
+        makeEmptyPacket(BackendTag.BindComplete),
+        encodeTextDataRow(['2']),
+        makePacket(BackendTag.CommandComplete, Buffer.from('SELECT 1\0')),
+        makePacket(BackendTag.ReadyForQuery, Buffer.from('I')),
+      ])
+    )
+    await expect(q2).resolves.toMatchObject({ rows: [{ v: 2 }] })
+  })
+
+  it('does not pipeline behind a cancelled active batch before ReadyForQuery arrives', async () => {
+    let syncsSeen = 0
+    let activeSock: net.Socket | undefined
+    const { port, sockets } = await startRawMockServer((sock, frames) => {
+      for (const f of frames) {
+        if (f.tag === FrontendTag.Sync) {
+          activeSock = sock
+          syncsSeen++
+        }
+      }
+    })
+
+    const conn = await Connection.connect({
+      host: '127.0.0.1',
+      port,
+      user: 'alice',
+      database: 'mydb',
+      sslmode: 'disable',
+    })
+    cleanups.push(() => conn.close().catch(() => {}))
+
+    const p1 = conn.query('SELECT SLOW')
+    await vi.waitFor(() => expect(syncsSeen).toBe(1))
+    const initialSockets = sockets.size
+
+    await conn.cancel()
+    expect(initialSockets).toBe(1)
+
+    const p2 = conn.query('SELECT NEXT')
+    await new Promise((r) => setTimeout(r, 15))
+    expect(syncsSeen).toBe(1)
+
+    // Complete p1 without 57014 so sync-barrier is emitted before NEXT
+    activeSock!.write(
+      Buffer.concat([
+        makeEmptyPacket(BackendTag.ParseComplete),
+        makePacket(BackendTag.ParameterDescription, Buffer.alloc(2)),
+        encodeSimpleFieldRowDesc('v'),
+        makeEmptyPacket(BackendTag.BindComplete),
+        encodeTextDataRow(['1']),
+        makePacket(BackendTag.CommandComplete, Buffer.from('SELECT 1\0')),
+        makePacket(BackendTag.ReadyForQuery, Buffer.from('I')),
+      ])
+    )
+    await expect(p1).resolves.toMatchObject({ rows: [{ v: 1 }] })
+    await vi.waitFor(() => expect(syncsSeen).toBe(2))
+    activeSock!.write(makePacket(BackendTag.ReadyForQuery, Buffer.from('I')))
+
+    await vi.waitFor(() => expect(syncsSeen).toBe(3))
+    activeSock!.write(
+      Buffer.concat([
+        makeEmptyPacket(BackendTag.ParseComplete),
+        makePacket(BackendTag.ParameterDescription, Buffer.alloc(2)),
+        encodeSimpleFieldRowDesc('v'),
+        makeEmptyPacket(BackendTag.BindComplete),
+        encodeTextDataRow(['2']),
+        makePacket(BackendTag.CommandComplete, Buffer.from('SELECT 1\0')),
+        makePacket(BackendTag.ReadyForQuery, Buffer.from('I')),
+      ])
+    )
+    await expect(p2).resolves.toMatchObject({ rows: [{ v: 2 }] })
+  })
+
+  it('rejects an autocommit write when ErrorResponse follows CommandComplete before ReadyForQuery (deferred constraint)', async () => {
+    const { port } = await startRawMockServer((sock, frames) => {
+      if (frames.some((f) => f.tag === FrontendTag.Sync)) {
+        sock.write(
+          Buffer.concat([
+            makeEmptyPacket(BackendTag.ParseComplete),
+            makePacket(BackendTag.ParameterDescription, Buffer.alloc(2)),
+            makeEmptyPacket(BackendTag.NoData),
+            makeEmptyPacket(BackendTag.BindComplete),
+            makePacket(BackendTag.CommandComplete, Buffer.from('INSERT 0 1\0')),
+            encodeErrorResponse({
+              code: '23505',
+              message: 'duplicate key value violates unique constraint',
+            }),
+            makePacket(BackendTag.ReadyForQuery, Buffer.from('I')),
+          ])
+        )
+      }
+    })
+
+    const conn = await Connection.connect({
+      host: '127.0.0.1',
+      port,
+      user: 'alice',
+      database: 'mydb',
+      sslmode: 'disable',
+    })
+    cleanups.push(() => conn.close().catch(() => {}))
+
+    await expect(conn.query('INSERT INTO deferred_tbl VALUES (1)')).rejects.toSatisfy(
+      (err: unknown) => err instanceof DatabaseError && err.code === '23505'
+    )
+    expect(conn.txStatus).toBe('I')
   })
 })

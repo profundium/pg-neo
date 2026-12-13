@@ -7,12 +7,7 @@ import {
   toTextCellDecoder,
   utf8Cell,
 } from './cell-decoders.js'
-import {
-  type BindParameter,
-  encodeBindParameter,
-  encodeBindValue,
-  encodeParameter,
-} from './param-encoder.js'
+import { type BindParameter, encodeBindValue, encodeParameter } from './param-encoder.js'
 import type {
   CreateTypeRegistryOptions,
   EncodeContext,
@@ -25,7 +20,19 @@ import type {
 } from './types.js'
 
 const MAX_CACHED_CELL_DECODERS = 512
-const EMPTY_OIDS: readonly number[] = Object.freeze([])
+
+function snapshotCodec(codec: TypeCodec, fallback?: TypeCodec): TypeCodec {
+  const proto = Object.getPrototypeOf(codec)
+  const isPlain = proto === Object.prototype || proto === null
+  return Object.freeze({
+    oid: codec.oid,
+    decodeText:
+      (isPlain ? codec.decodeText : codec.decodeText?.bind(codec)) ?? fallback?.decodeText,
+    decodeBinary:
+      (isPlain ? codec.decodeBinary : codec.decodeBinary?.bind(codec)) ?? fallback?.decodeBinary,
+    encode: (isPlain ? codec.encode : codec.encode?.bind(codec)) ?? fallback?.encode,
+  })
+}
 
 /**
  * Immutable PostgreSQL type registry handling text & binary field decoding
@@ -38,7 +45,6 @@ export class TypeRegistry {
   private readonly codecs: ReadonlyMap<number, TypeCodec>
   private readonly legacyParsers: LegacyTypeParsers | undefined
   private readonly cellDecoders = new Map<number, CellDecoder>()
-  private readonly hasEncodeOverride: boolean
 
   constructor(
     codecs: ReadonlyMap<number, TypeCodec>,
@@ -51,14 +57,13 @@ export class TypeRegistry {
   ) {
     const frozen = new Map<number, TypeCodec>()
     for (const [oid, codec] of codecs) {
-      frozen.set(oid, Object.freeze({ ...codec }))
+      frozen.set(oid, snapshotCodec(codec))
     }
     this.codecs = frozen
     this.preset = options.preset ?? 'pg8'
     this.utcTimestamps = options.utcTimestamps ?? this.preset === 'modern'
     this.encodeDatesAsUtc = options.encodeDatesAsUtc
     this.legacyParsers = options.legacyParsers
-    this.hasEncodeOverride = this.encodeParameter !== TypeRegistry.prototype.encodeParameter
   }
 
   private shouldEncodeDatesAsUtc(utcOverride?: boolean): boolean {
@@ -179,33 +184,14 @@ export class TypeRegistry {
   }
 
   /**
-   * @internal Like `encodeParameter`, but leaves text values as strings for `MessageEncoder.bind()`.
-   */
-  encodeBindParameter(value: unknown, partialCtx: Partial<EncodeContext> = {}): BindParameter {
-    if (this.hasEncodeOverride) {
-      const encoded = this.encodeParameter(value, partialCtx)
-      return { oid: encoded.oid, format: encoded.format, value: encoded.value }
-    }
-    return encodeBindParameter({
-      codecs: this.codecs,
-      value,
-      ctx: {
-        preferredFormat: partialCtx.preferredFormat ?? 0,
-        paramTypeOid: partialCtx.paramTypeOid,
-        utcTimestamps: this.shouldEncodeDatesAsUtc(partialCtx.utcTimestamps),
-      },
-    })
-  }
-
-  /**
-   * @internal Flat-argument version of `encodeBindParameter` avoiding per-parameter context objects.
+   * @internal Encodes a parameter for `MessageEncoder.bind()`, leaving text values as strings.
    */
   encodeBindParam(
     value: unknown,
     preferredFormat: WireFormat,
     paramTypeOid: number | undefined
   ): BindParameter {
-    if (this.hasEncodeOverride) {
+    if (this.encodeParameter !== TypeRegistry.prototype.encodeParameter) {
       const encoded = this.encodeParameter(value, { preferredFormat, paramTypeOid })
       return { oid: encoded.oid, format: encoded.format, value: encoded.value }
     }
@@ -222,8 +208,7 @@ export class TypeRegistry {
   withCodecs(additional: ReadonlyArray<TypeCodec>): TypeRegistry {
     const next = new Map(this.codecs)
     for (const codec of additional) {
-      const existing = next.get(codec.oid)
-      next.set(codec.oid, { ...existing, ...codec })
+      next.set(codec.oid, snapshotCodec(codec, next.get(codec.oid)))
     }
     return new TypeRegistry(next, {
       preset: this.preset,
@@ -308,6 +293,6 @@ export function resolveParamOids(
   _values: ReadonlyArray<unknown> | undefined,
   _preferredFormat: WireFormat,
   explicitTypes?: readonly number[]
-): readonly number[] {
-  return explicitTypes ? [...explicitTypes] : EMPTY_OIDS
+): number[] {
+  return explicitTypes ? [...explicitTypes] : []
 }

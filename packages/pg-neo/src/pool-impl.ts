@@ -122,7 +122,6 @@ interface SharedLane {
   client?: PoolClient | undefined
   connection?: Connection | undefined
   inflight: number
-  closing: boolean
 }
 
 interface QuerySnapshot<T> {
@@ -459,7 +458,6 @@ export class Pool implements AsyncDisposable, PoolReleaseHost {
         client: idleClient,
         connection: idleClient.connection,
         inflight: 1,
-        closing: false,
       }
       this.sharedLanes.push(lane)
       try {
@@ -473,13 +471,13 @@ export class Pool implements AsyncDisposable, PoolReleaseHost {
       this.waitQueue.size === 0 &&
       (this.idle.length > 0 || this.entries.size + this.pendingCreates < this.max)
     ) {
-      const lane: SharedLane = { inflight: 1, closing: false }
+      const lane: SharedLane = { inflight: 1 }
       this.sharedLanes.push(lane)
       try {
         const client = await this.connectInternal(snapshot.signal)
         lane.client = client
         lane.connection = client.connection
-        if (this.closed || lane.closing) {
+        if (this.closed) {
           throw new PoolError('POOL_CLOSED', 'Pool is closing')
         }
         return await client.connection.query(snapshot.request, snapshot.values)
@@ -497,7 +495,6 @@ export class Pool implements AsyncDisposable, PoolReleaseHost {
       const lane = this.sharedLanes[i]!
       const conn = lane.connection
       if (
-        lane.closing ||
         conn === undefined ||
         (conn.state !== 'ready' && conn.state !== 'busy') ||
         lane.inflight >= this.maxLaneInflight
@@ -631,9 +628,6 @@ export class Pool implements AsyncDisposable, PoolReleaseHost {
       return this.closingPromise
     }
     this.closed = true
-    for (let i = 0; i < this.sharedLanes.length; i++) {
-      this.sharedLanes[i]!.closing = true
-    }
     this.sharedLanes.length = 0
 
     if (this.maintenanceTimer !== undefined) {
