@@ -1,4 +1,9 @@
-import { decodeBinaryArray, decodeTextArray, decodeTextIntArray } from './arrays.js'
+import {
+  decodeBinaryArray,
+  decodeTextArray,
+  decodeTextIntArray,
+  decodeTextStringArray,
+} from './arrays.js'
 import {
   decodeBoolBinary,
   decodeByteaBinary,
@@ -30,9 +35,10 @@ import {
   decodeFloatText,
   decodeIntText,
   decodeJsonText,
+  decodeLocalDateText,
   decodeStringText,
+  decodeUtcDateText,
   decodeUtcTimestampText,
-  parseDateText,
   parseTimestampText,
 } from './text-codecs.js'
 import type { TypeCodec, TypePreset } from './types.js'
@@ -116,7 +122,7 @@ export function buildBuiltinCodecs(preset: TypePreset, utcTimestamps: boolean): 
     },
     {
       oid: OID.DATE,
-      decodeText: (raw) => parseDateText(raw, utcTimestamps),
+      decodeText: utcTimestamps ? decodeUtcDateText : decodeLocalDateText,
       decodeBinary: utcTimestamps ? decodeUtcDateBinary : (bytes) => decodeDateBinary(bytes, false),
     },
     {
@@ -158,7 +164,9 @@ export function deriveArrayCodecs(codecMap: Map<number, TypeCodec>): void {
       decodeText:
         decodeElemText === decodeIntText
           ? decodeTextIntArray
-          : (raw) => decodeTextArray(raw, decodeElemText),
+          : decodeElemText === decodeStringText
+            ? decodeTextStringArray
+            : (raw) => decodeTextArray(raw, decodeElemText),
     }
     if (decodeElemBinary !== undefined) {
       arrayCodec.decodeBinary = registerBinaryArrayDecoder(

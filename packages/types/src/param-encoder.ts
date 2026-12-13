@@ -78,7 +78,8 @@ export function encodeBindValue(
   value: unknown,
   preferredFormat: WireFormat,
   paramTypeOid: number | undefined,
-  utcTimestamps: boolean
+  utcTimestamps: boolean,
+  hasCustomEncoders = true
 ): BindParameter {
   if (value === null || value === undefined) {
     return { oid: paramTypeOid ?? 0, format: 0, value: null }
@@ -94,10 +95,17 @@ export function encodeBindValue(
         toPostgres: (prepare: (v: unknown) => unknown) => unknown
       }
     ).toPostgres((inner) => inner)
-    return encodeBindValue(codecs, customVal, preferredFormat, paramTypeOid, utcTimestamps)
+    return encodeBindValue(
+      codecs,
+      customVal,
+      preferredFormat,
+      paramTypeOid,
+      utcTimestamps,
+      hasCustomEncoders
+    )
   }
 
-  if (paramTypeOid !== undefined) {
+  if (hasCustomEncoders && paramTypeOid !== undefined) {
     const customCodec = codecs.get(paramTypeOid)
     if (customCodec?.encode !== undefined) {
       return customCodec.encode(value, { preferredFormat, paramTypeOid, utcTimestamps })
@@ -302,7 +310,7 @@ function encodeArrayValue(
       arr,
       elemOid,
       (item) => {
-        const encoded = encodeBindValue(codecs, item, 1, elemOid, utcTimestamps)
+        const encoded = encodeBindValue(codecs, item, 1, elemOid, utcTimestamps, true)
         if (encoded.format !== 1) {
           canBinary = false
         }

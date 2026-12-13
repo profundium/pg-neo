@@ -1,4 +1,4 @@
-import { decodeIntText } from './text-codecs.js'
+import { decodeIntText, decodeStringText } from './text-codecs.js'
 import type { EncodeContext } from './types.js'
 
 const ASCII_ZERO = 48 /* '0' */
@@ -20,6 +20,88 @@ function findArrayStart(input: string): number {
   return i
 }
 
+function parseArrayDimension<T>(
+  input: string,
+  pos: number,
+  delimiter: string,
+  delimCode: number,
+  parseElement: (raw: string) => T
+): [unknown[], number] {
+  if (input.charCodeAt(pos) !== 123) {
+    throw new SyntaxError(`Expected '{' at offset ${pos}`)
+  }
+  pos++ // consume '{'
+  const result: unknown[] = []
+
+  if (input.charCodeAt(pos) === 125 /* '}' */) {
+    return [result, pos + 1]
+  }
+
+  while (pos < input.length) {
+    const ch = input.charCodeAt(pos)
+    if (ch === 123 /* '{' */) {
+      const [nested, nextPos] = parseArrayDimension(input, pos, delimiter, delimCode, parseElement)
+      result.push(nested)
+      pos = nextPos
+    } else if (ch === 34 /* '"' */) {
+      pos++ // consume opening '"'
+      let quoted = ''
+      let segmentStart = pos
+      let closed = false
+      while (pos < input.length) {
+        const c = input.charCodeAt(pos)
+        if (c === 92 /* '\\' */) {
+          quoted += input.slice(segmentStart, pos)
+          pos++
+          if (pos >= input.length) {
+            throw new SyntaxError('Unterminated escape in quoted array item')
+          }
+          quoted += input[pos]!
+          pos++
+          segmentStart = pos
+        } else if (c === 34 /* '"' */) {
+          quoted += input.slice(segmentStart, pos)
+          pos++
+          closed = true
+          break
+        } else {
+          pos++
+        }
+      }
+      if (!closed) {
+        throw new SyntaxError('Unterminated quoted array item')
+      }
+      result.push(parseElement(quoted))
+    } else {
+      const valStart = pos
+      while (pos < input.length) {
+        const c = input.charCodeAt(pos)
+        if (c === delimCode || c === 125 /* '}' */) {
+          break
+        }
+        pos++
+      }
+      const raw = input.slice(valStart, pos)
+      if (raw.length === 4 && raw.toUpperCase() === 'NULL') {
+        result.push(null)
+      } else {
+        result.push(parseElement(raw))
+      }
+    }
+
+    const sep = input.charCodeAt(pos)
+    if (sep === delimCode) {
+      pos++
+    } else if (sep === 125 /* '}' */) {
+      return [result, pos + 1]
+    } else {
+      throw new SyntaxError(`Expected '${delimiter}' or '}' at offset ${pos} in array literal`)
+    }
+  }
+
+  throw new SyntaxError('Unexpected end of PostgreSQL array literal')
+}
+
 /**
  * Parses a PostgreSQL text-format array literal (including multi-dimensional arrays,
  * quoted elements, escape sequences, unquoted NULL vs quoted "NULL", and dim prefixes).
@@ -34,86 +116,13 @@ export function decodeTextArray<T>(
     throw new SyntaxError(`Invalid PostgreSQL array literal: ${input}`)
   }
 
-  const delimCode = delimiter.charCodeAt(0)
-  let pos = start
-
-  const parseDimension = (): unknown[] => {
-    if (input.charCodeAt(pos) !== 123) {
-      throw new SyntaxError(`Expected '{' at offset ${pos}`)
-    }
-    pos++ // consume '{'
-    const result: unknown[] = []
-
-    if (input.charCodeAt(pos) === 125 /* '}' */) {
-      pos++
-      return result
-    }
-
-    while (pos < input.length) {
-      const ch = input.charCodeAt(pos)
-      if (ch === 123 /* '{' */) {
-        result.push(parseDimension())
-      } else if (ch === 34 /* '"' */) {
-        pos++ // consume opening '"'
-        let quoted = ''
-        let segmentStart = pos
-        let closed = false
-        while (pos < input.length) {
-          const c = input.charCodeAt(pos)
-          if (c === 92 /* '\\' */) {
-            quoted += input.slice(segmentStart, pos)
-            pos++
-            if (pos >= input.length) {
-              throw new SyntaxError('Unterminated escape in quoted array item')
-            }
-            quoted += input[pos]!
-            pos++
-            segmentStart = pos
-          } else if (c === 34 /* '"' */) {
-            quoted += input.slice(segmentStart, pos)
-            pos++
-            closed = true
-            break
-          } else {
-            pos++
-          }
-        }
-        if (!closed) {
-          throw new SyntaxError('Unterminated quoted array item')
-        }
-        result.push(parseElement(quoted))
-      } else {
-        const valStart = pos
-        while (pos < input.length) {
-          const c = input.charCodeAt(pos)
-          if (c === delimCode || c === 125 /* '}' */) {
-            break
-          }
-          pos++
-        }
-        const raw = input.slice(valStart, pos)
-        if (raw.length === 4 && raw.toUpperCase() === 'NULL') {
-          result.push(null)
-        } else {
-          result.push(parseElement(raw))
-        }
-      }
-
-      const sep = input.charCodeAt(pos)
-      if (sep === delimCode) {
-        pos++
-      } else if (sep === 125 /* '}' */) {
-        pos++
-        return result
-      } else {
-        throw new SyntaxError(`Expected '${delimiter}' or '}' at offset ${pos} in array literal`)
-      }
-    }
-
-    throw new SyntaxError('Unexpected end of PostgreSQL array literal')
-  }
-
-  const parsed = parseDimension()
+  const [parsed, pos] = parseArrayDimension(
+    input,
+    start,
+    delimiter,
+    delimiter.charCodeAt(0),
+    parseElement
+  )
   if (pos !== input.length) {
     // Allow trailing whitespace if any, reject garbage
     const rest = input.slice(pos).trim()
@@ -122,6 +131,11 @@ export function decodeTextArray<T>(
     }
   }
   return parsed
+}
+
+/** @internal Named codec entry so cell-decoders can match string arrays via FAST_TEXT. */
+export function decodeTextStringArray(input: string): unknown[] {
+  return decodeTextArray(input, decodeStringText)
 }
 
 /** @internal Fast path for flat text int2/int4/oid arrays without quotes or bounds prefixes. */

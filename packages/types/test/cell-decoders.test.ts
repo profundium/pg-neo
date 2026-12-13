@@ -69,13 +69,21 @@ describe('TypeRegistry.cellDecoder', () => {
       [OID.TEXT, 'héllo👋'],
       [OID.TEXT, ''],
       ...Array.from(
-        { length: 15 },
-        (_, n) => [OID.TEXT, 'abcdefghijklmno'.slice(0, n)] as [number, string]
+        { length: 26 },
+        (_, n) => [OID.TEXT, 'abcdefghijklmnopqrstuvwxyz'.slice(0, n)] as [number, string]
       ),
       [OID.TEXT, 'é'],
       [OID.TEXT, 'naïve'],
       [OID.TEXT, 'abcdefghijk€'],
+      [OID.TEXT, 'abcdefghijklmnopqr€'],
       [OID.TEXT, '\x7f~ '],
+      [OID.DATE, '2024-02-29'],
+      [OID.DATE, '2026-12-11'],
+      [OID.DATE, '0050-01-01'],
+      [OID.DATE, '0044-03-15 BC'],
+      [OID.DATE, 'infinity'],
+      [OID.DATE, '-infinity'],
+      [OID.DATE, 'not-a-date'],
       [OID.FLOAT8, '-1.5e-300'],
       [OID.TIMESTAMPTZ, '2026-12-11 13:45:12.123456+03'],
       [OID.TIMESTAMPTZ, '2026-12-11 13:45:12+03'],
@@ -117,8 +125,24 @@ describe('TypeRegistry.cellDecoder', () => {
       [OID.FLOAT4, '3.4028235e+38'],
       [OID.FLOAT4, '1.5'],
       [OID.JSONB, '{"a":[1,"é"]}'],
+      [OID.INT4_ARRAY, '{}'],
       [OID.INT4_ARRAY, '{1,NULL,-3}'],
+      [OID.INT4_ARRAY, '{0,2147483647,-2147483648,4294967295}'],
+      [OID.INT4_ARRAY, '[1:2]={1,2}'],
+      [OID.INT4_ARRAY, '{{1,2},{3,4}}'],
+      [OID.INT4_ARRAY, '{null}'],
+      [OID.INT4_ARRAY, '{1,}'],
+      [OID.INT4_ARRAY, '{1,bad}'],
+      [OID.TEXT_ARRAY, '{}'],
+      [OID.TEXT_ARRAY, '{foo,bar,baz}'],
+      [OID.TEXT_ARRAY, '{NULL,null,"NULL"}'],
+      [OID.TEXT_ARRAY, '{"hello world","a,b",""}'],
       [OID.TEXT_ARRAY, '{"a b",NULL,"\\"q\\""}'],
+      [OID.TEXT_ARRAY, '{{a,b},{c,d}}'],
+      [OID.TEXT_ARRAY, '{,a}'],
+      [OID.TEXT_ARRAY, '{a,}'],
+      [OID.TEXT_ARRAY, '{"café",é}'],
+      [OID.TEXT_ARRAY, '{a}b}'],
       [999_999, 'unknown type'],
     ]
     for (const [oid, text] of cases) {
@@ -200,5 +224,31 @@ describe('TypeRegistry.cellDecoder', () => {
     expect(new TextOverride(new Map()).cellDecoder(OID.TEXT, 0)(buf, 0, 3)).toBe('t:25:abc')
     expect(new BinaryOverride(new Map()).cellDecoder(OID.INT4, 1)(buf, 0, 3)).toBe('b:23:3')
     expect(new FieldOverride(new Map()).cellDecoder(OID.INT4, 0)(buf, 0, 3)).toBe('f:23:0:3')
+  })
+
+  it('skips custom encoder lookup when none exist while honoring custom codec encoders', () => {
+    const defaultReg = createTypeRegistry()
+    expect(defaultReg.encodeBindParam(42, 0, OID.INT4)).toEqual({
+      oid: OID.INT4,
+      format: 0,
+      value: '42',
+    })
+
+    const encodedCustom = Buffer.from('custom:42')
+    const customReg = defaultReg.withCodecs([
+      {
+        oid: OID.INT4,
+        encode: (value) => ({
+          oid: OID.INT4,
+          format: 0,
+          value: Buffer.from(`custom:${String(value)}`),
+        }),
+      },
+    ])
+    expect(customReg.encodeBindParam(42, 0, OID.INT4)).toEqual({
+      oid: OID.INT4,
+      format: 0,
+      value: encodedCustom,
+    })
   })
 })

@@ -10,6 +10,7 @@ import {
   PROTOCOL_VERSION_3_0,
   PROTOCOL_VERSION_3_2,
   type TransactionStatus,
+  validateDataRowPayload,
 } from '@pg-neo/protocol'
 import { resolveParamOids, type TypeRegistry, type WireFormat } from '@pg-neo/types'
 import {
@@ -419,6 +420,7 @@ export class Connection implements AsyncDisposable {
       onMessage: (msg) => this.onBackendMessage(msg),
       onDataRowRaw: (buf, payloadOffset, payloadByteLength, fieldCount) =>
         this.onRawDataRow(buf, payloadOffset, payloadByteLength, fieldCount),
+      validateRawDataRow: false,
     })
     this.startupAuthHost = {
       config: this.config,
@@ -2517,8 +2519,12 @@ export class Connection implements AsyncDisposable {
     fieldCount: number
   ): void {
     const batch = this.activeBatch
-    if (batch === undefined) return
+    if (batch === undefined) {
+      validateDataRowPayload(buf, payloadOffset, payloadByteLength, fieldCount)
+      return
+    }
     if (batch.kind === 'raw') {
+      validateDataRowPayload(buf, payloadOffset, payloadByteLength, fieldCount)
       if (batch.rawHandler && batch.rawController) {
         const row = new BorrowedDataRow(buf, payloadOffset, payloadByteLength, fieldCount)
         batch.rawHandler.onDataRow(row, batch.rawController)
@@ -2526,9 +2532,13 @@ export class Connection implements AsyncDisposable {
       return
     }
     const step = batch.steps[batch.currentStepIndex]
-    if (step === undefined || step.completed) return
+    if (step === undefined || step.completed) {
+      validateDataRowPayload(buf, payloadOffset, payloadByteLength, fieldCount)
+      return
+    }
 
     if (!this.enforceRowBudgets(batch, step, payloadByteLength)) {
+      validateDataRowPayload(buf, payloadOffset, payloadByteLength, fieldCount)
       return
     }
 
@@ -2548,13 +2558,16 @@ export class Connection implements AsyncDisposable {
           }
         }
       }
-      const materialized = decoder.decodeRaw(buf, payloadOffset, fieldCount)
+      const materialized = decoder.decodeRaw(buf, payloadOffset, fieldCount, payloadByteLength)
       if (step.request.onRow !== undefined) {
         step.request.onRow(materialized)
       } else {
         step.rows.push(materialized)
       }
     } catch (err) {
+      if (err instanceof ProtocolError) {
+        throw err
+      }
       this.failStepInBatch(batch, step, err instanceof Error ? err : new Error(String(err)))
     }
   }

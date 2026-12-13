@@ -115,6 +115,16 @@ export function parseDateText(value: string, utc = false): Date | number {
   return buildJsDate(year, month, day, 0, 0, 0, 0, utc)
 }
 
+/** @internal Named codec entry so cell-decoders can match UTC text dates via FAST_TEXT. */
+export function decodeUtcDateText(value: string): Date | number {
+  return parseDateText(value, true)
+}
+
+/** @internal Named codec entry so cell-decoders can match local text dates via FAST_TEXT. */
+export function decodeLocalDateText(value: string): Date | number {
+  return parseDateText(value, false)
+}
+
 const ASCII_ZERO = 48 /* '0' */
 
 // Fixed-position ISO output from PostgreSQL. Uncommon spellings and early years

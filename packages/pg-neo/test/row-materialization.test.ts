@@ -1,4 +1,9 @@
-import { type BorrowedDataRow, type FieldDescription, FrameReader } from '@pg-neo/protocol'
+import {
+  type BorrowedDataRow,
+  type FieldDescription,
+  FrameReader,
+  ProtocolError,
+} from '@pg-neo/protocol'
 import { createTypeRegistry, TypeRegistry, type WireFormat } from '@pg-neo/types'
 import { describe, expect, it } from 'vitest'
 import type { RowMode } from '../src/connection.js'
@@ -131,5 +136,46 @@ describe('RowDecoder', () => {
       'array'
     )
     expect(res.raw).toEqual([[25, 0, [104, 105]]])
+  })
+
+  it('validates column lengths and trailing bytes in decodeRaw when payloadByteLength is given', () => {
+    const registry = createTypeRegistry()
+    const fields = [makeField('a', 25)]
+    const decoder = new RowDecoder({ fields, registry, rowMode: 'object' })
+
+    // Truncated column length header (fieldCount=1, only 2 bytes of colLen)
+    const truncatedHeader = Buffer.from([0, 1, 0, 0])
+    expect(() => decoder.decodeRaw(truncatedHeader, 0, 1, truncatedHeader.length)).toThrow(
+      ProtocolError
+    )
+
+    // Column length extends past payload end
+    const oversizedCol = Buffer.alloc(7)
+    oversizedCol.writeInt16BE(1, 0)
+    oversizedCol.writeInt32BE(10, 2)
+    expect(() => decoder.decodeRaw(oversizedCol, 0, 1, oversizedCol.length)).toThrow(ProtocolError)
+
+    // Trailing byte after declared columns
+    const valid = buildDataRow(['ok'])
+    const validPayload = valid.subarray(5)
+    const withTrailing = Buffer.concat([validPayload, Buffer.from([0x99])])
+    expect(() => decoder.decodeRaw(withTrailing, 0, 1, withTrailing.length)).toThrow(ProtocolError)
+
+    // clampToFields still validates skipped trailing columns and trailing bytes
+    const clampedDecoder = new RowDecoder({
+      fields,
+      registry,
+      rowMode: 'object',
+      clampToFields: true,
+    })
+    const twoCols = buildDataRow(['ok', 'extra']).subarray(5)
+    expect(clampedDecoder.decodeRaw(twoCols, 0, 2, twoCols.length)).toEqual({ a: 'ok' })
+    const badExtraCol = Buffer.concat([
+      validPayload,
+      Buffer.from([0, 0, 0, 99, 1]), // claims 99 bytes for extra col
+    ])
+    expect(() => clampedDecoder.decodeRaw(badExtraCol, 0, 2, badExtraCol.length)).toThrow(
+      ProtocolError
+    )
   })
 })

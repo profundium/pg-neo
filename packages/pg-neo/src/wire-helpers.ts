@@ -102,7 +102,7 @@ export function encodeQueryParams(
   if (len === 0) {
     return EMPTY_ENCODED_PARAMS
   }
-  const paramFormats: WireFormat[] = new Array(len)
+  let paramFormats: WireFormat[] | undefined
   const paramValues: Array<Uint8Array | string | null> = new Array(len)
 
   for (let i = 0; i < len; i++) {
@@ -119,9 +119,14 @@ export function encodeQueryParams(
       binaryMode && resolvedOid !== undefined ? 1 : 0,
       resolvedOid
     )
-    paramFormats[i] = encoded.format
+    if (encoded.format === 1) {
+      if (paramFormats === undefined) {
+        paramFormats = new Array<WireFormat>(len).fill(0)
+      }
+      paramFormats[i] = 1
+    }
     paramValues[i] = encoded.value
   }
 
-  return { paramFormats, paramValues }
+  return { paramFormats: paramFormats ?? EMPTY_WIRE_FORMATS, paramValues }
 }

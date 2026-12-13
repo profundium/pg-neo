@@ -289,4 +289,70 @@ describe('FrameReader', () => {
     ])
     expect(Object.isFrozen(messages[0])).toBe(true)
   })
+
+  it('handles contiguous multi-frame chunks with trailing partials and reset() inside callback', () => {
+    const messages: BackendMessage[] = []
+    const reader = new FrameReader({
+      onMessage: (m) => {
+        messages.push(m)
+        if (m.kind === 'ParseComplete') {
+          reader.reset()
+        }
+      },
+    })
+
+    const cmd24 = 'ABCDEFGHIJKLMNOPQRSTUVWX' // 24 ASCII bytes
+    const wire = Buffer.concat([
+      frame(BackendTag.CommandComplete, (p) => p.push(cstr(cmd24))),
+      frame(BackendTag.CommandComplete, (p) => p.push(cstr('héllo'))),
+      frame(BackendTag.CommandComplete, (p) => p.push(Buffer.from('A\0B\0', 'utf8'))),
+      frame(BackendTag.ReadyForQuery, (p) => p.push(Buffer.from('I'))),
+    ])
+
+    // Push all except final 2 bytes so trailing partial frame buffers after contiguous fast path
+    reader.push(wire.subarray(0, wire.length - 2))
+    expect(messages).toEqual([
+      { kind: 'CommandComplete', text: cmd24 },
+      { kind: 'CommandComplete', text: 'héllo' },
+      { kind: 'CommandComplete', text: 'A' },
+    ])
+    reader.push(wire.subarray(wire.length - 2))
+    expect(messages.at(-1)).toEqual({ kind: 'ReadyForQuery', status: 'I' })
+
+    // reset() mid-chunk halts parsing of trailing frames in that chunk
+    const stopped: BackendMessage[] = []
+    messages.length = 0
+    const haltReader = new FrameReader({
+      onMessage: (m) => {
+        stopped.push(m)
+        if (m.kind === 'ParseComplete') haltReader.reset()
+      },
+    })
+    haltReader.push(
+      Buffer.concat([
+        frame(BackendTag.ParseComplete, () => {}),
+        frame(BackendTag.ReadyForQuery, (p) => p.push(Buffer.from('I'))),
+      ])
+    )
+    expect(stopped).toEqual([{ kind: 'ParseComplete' }])
+  })
+
+  it('supports validateRawDataRow: false while still validating DataRow headers', () => {
+    const rawRows: number[] = []
+    const reader = new FrameReader({
+      onMessage: () => {},
+      validateRawDataRow: false,
+      onDataRowRaw: (_buf, _off, len) => rawRows.push(len),
+    })
+    reader.push(buildDataRowFrame([Buffer.from('ok')]))
+    expect(rawRows).toEqual([8])
+
+    expect(() => reader.push(frame(BackendTag.DataRow, (p) => p.push(Buffer.from([0]))))).toThrow(
+      ProtocolError
+    )
+    reader.reset()
+    expect(() => reader.push(frame(BackendTag.DataRow, (p) => p.push(i16(-1))))).toThrow(
+      ProtocolError
+    )
+  })
 })

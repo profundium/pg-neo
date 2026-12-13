@@ -43,6 +43,7 @@ export class TypeRegistry {
   readonly utcTimestamps: boolean
   private readonly encodeDatesAsUtc: boolean | (() => boolean) | undefined
   private readonly codecs: ReadonlyMap<number, TypeCodec>
+  private readonly hasCustomEncoders: boolean
   private readonly legacyParsers: LegacyTypeParsers | undefined
   private readonly cellDecoders = new Map<number, CellDecoder>()
 
@@ -56,10 +57,16 @@ export class TypeRegistry {
     } = {}
   ) {
     const frozen = new Map<number, TypeCodec>()
+    let hasCustomEncoders = false
     for (const [oid, codec] of codecs) {
-      frozen.set(oid, snapshotCodec(codec))
+      const snapped = snapshotCodec(codec)
+      if (snapped.encode !== undefined) {
+        hasCustomEncoders = true
+      }
+      frozen.set(oid, snapped)
     }
     this.codecs = frozen
+    this.hasCustomEncoders = hasCustomEncoders
     this.preset = options.preset ?? 'pg8'
     this.utcTimestamps = options.utcTimestamps ?? this.preset === 'modern'
     this.encodeDatesAsUtc = options.encodeDatesAsUtc
@@ -200,7 +207,8 @@ export class TypeRegistry {
       value,
       preferredFormat,
       paramTypeOid,
-      this.shouldEncodeDatesAsUtc(undefined)
+      this.shouldEncodeDatesAsUtc(undefined),
+      this.hasCustomEncoders
     )
   }
 

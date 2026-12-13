@@ -1,3 +1,4 @@
+import { decodeTextIntArray, decodeTextStringArray } from './arrays.js'
 import {
   decodeBoolBinary,
   decodeFloat4Binary,
@@ -21,13 +22,15 @@ import {
   decodeBoolText,
   decodeFloatText,
   decodeIntText,
+  decodeLocalDateText,
   decodeStringText,
+  decodeUtcDateText,
   decodeUtcTimestampText,
 } from './text-codecs.js'
 import type { BinaryDecoderFn, TextDecoderFn } from './types.js'
 
 const ASCII_ZERO = 48 /* '0' */
-const SHORT_ASCII_MAX = 12
+const SHORT_ASCII_MAX = 24
 
 /** Decodes one DataRow cell straight from the wire buffer. */
 export type CellDecoder = (buf: Buffer, offset: number, length: number) => unknown
@@ -42,7 +45,9 @@ export function utf8Cell(buf: Buffer, offset: number, length: number): string {
   let bits = 0
   for (let i = offset; i < offset + length; i++) bits |= buf[i]!
   if (bits > 0x7f) return buf.toString('utf8', offset, offset + length)
-  return shortAsciiString(buf, offset, length)
+  return length <= 12
+    ? shortAsciiString(buf, offset, length)
+    : shortAsciiString(buf, offset, 12) + shortAsciiString(buf, offset + 12, length - 12)
 }
 
 // Short ASCII cells avoid TextDecoder/Buffer UTF-8 decoding overhead by calling String.fromCharCode
@@ -285,6 +290,142 @@ function jsonbCell(buf: Buffer, offset: number, length: number): unknown {
   return decodeJsonbBinary(cellBytes(buf, offset, length))
 }
 
+function dateTextCell(
+  buf: Buffer,
+  offset: number,
+  length: number,
+  utc: boolean,
+  fallback: (raw: string) => unknown
+): unknown {
+  if (length === 10 && buf[offset + 4] === 45 /* '-' */ && buf[offset + 7] === 45 /* '-' */) {
+    const century = twoDigits(buf, offset)
+    const yy = twoDigits(buf, offset + 2)
+    const month = twoDigits(buf, offset + 5)
+    const day = twoDigits(buf, offset + 8)
+    if (century >= 1 && yy >= 0 && month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+      const year = century * 100 + yy
+      return utc
+        ? new Date(daysFromCivil(year, month, day) * MS_PER_DAY)
+        : new Date(year, month - 1, day)
+    }
+  }
+  return fallback(utf8Cell(buf, offset, length))
+}
+
+function utcDateTextCell(buf: Buffer, offset: number, length: number): unknown {
+  return dateTextCell(buf, offset, length, true, decodeUtcDateText)
+}
+
+function localDateTextCell(buf: Buffer, offset: number, length: number): unknown {
+  return dateTextCell(buf, offset, length, false, decodeLocalDateText)
+}
+
+function intArrayTextCell(buf: Buffer, offset: number, length: number): unknown {
+  const end = offset + length - 1
+  if (length < 2 || buf[offset] !== 123 /* '{' */ || buf[end] !== 125 /* '}' */) {
+    return decodeTextIntArray(utf8Cell(buf, offset, length))
+  }
+  if (length === 2) return []
+
+  const result: Array<number | null> = []
+  let pos = offset + 1
+  while (pos < end) {
+    if (
+      pos + 4 <= end &&
+      buf[pos] === 78 /* 'N' */ &&
+      buf[pos + 1] === 85 /* 'U' */ &&
+      buf[pos + 2] === 76 /* 'L' */ &&
+      buf[pos + 3] === 76 /* 'L' */
+    ) {
+      pos += 4
+      result.push(null)
+    } else {
+      const negative = buf[pos] === 45 /* '-' */
+      if (negative) pos++
+      const start = pos
+      let n = 0
+      while (pos < end) {
+        const digit = buf[pos]! - ASCII_ZERO
+        if (digit < 0 || digit > 9) break
+        n = n * 10 + digit
+        pos++
+      }
+      if (pos === start || pos - start > 10) {
+        return decodeTextIntArray(utf8Cell(buf, offset, length))
+      }
+      result.push(negative ? -n : n)
+    }
+    if (pos === end) return result
+    if (buf[pos++] !== 44 /* ',' */) break
+  }
+  return decodeTextIntArray(utf8Cell(buf, offset, length))
+}
+
+function textArrayTextCell(buf: Buffer, offset: number, length: number): unknown {
+  const end = offset + length - 1
+  if (length < 2 || buf[offset] !== 123 /* '{' */ || buf[end] !== 125 /* '}' */) {
+    return decodeTextStringArray(utf8Cell(buf, offset, length))
+  }
+  if (length === 2) return []
+
+  const result: Array<string | null> = []
+  let pos = offset + 1
+  while (pos < end) {
+    const b = buf[pos]!
+    if (b === 123 /* '{' */) {
+      return decodeTextStringArray(utf8Cell(buf, offset, length))
+    }
+    if (b === 34 /* '"' */) {
+      pos++
+      const tokStart = pos
+      let closed = false
+      while (pos < end) {
+        const c = buf[pos]!
+        if (c === 92 /* '\\' */) {
+          return decodeTextStringArray(utf8Cell(buf, offset, length))
+        }
+        if (c === 34 /* '"' */) {
+          closed = true
+          break
+        }
+        pos++
+      }
+      if (!closed) {
+        return decodeTextStringArray(utf8Cell(buf, offset, length))
+      }
+      result.push(utf8Cell(buf, tokStart, pos - tokStart))
+      pos++ // consume closing '"'
+    } else {
+      const tokStart = pos
+      while (pos < end) {
+        const c = buf[pos]!
+        if (c === 44 /* ',' */) break
+        if (c === 125 /* '}' */) {
+          return decodeTextStringArray(utf8Cell(buf, offset, length))
+        }
+        pos++
+      }
+      const tokLen = pos - tokStart
+      if (
+        tokLen === 4 &&
+        (buf[tokStart]! & 0xdf) === 78 /* 'N' */ &&
+        (buf[tokStart + 1]! & 0xdf) === 85 /* 'U' */ &&
+        (buf[tokStart + 2]! & 0xdf) === 76 /* 'L' */ &&
+        (buf[tokStart + 3]! & 0xdf) === 76 /* 'L' */
+      ) {
+        result.push(null)
+      } else {
+        result.push(utf8Cell(buf, tokStart, tokLen))
+      }
+    }
+    if (pos === end) return result
+    if (buf[pos++] !== 44 /* ',' */ || pos === end) {
+      return decodeTextStringArray(utf8Cell(buf, offset, length))
+    }
+  }
+  return decodeTextStringArray(utf8Cell(buf, offset, length))
+}
+
 function fixedWidth(width: number, read: CellDecoder, decode: BinaryDecoderFn): CellDecoder {
   return (buf, offset, length) =>
     length === width ? read(buf, offset, length) : decode(cellBytes(buf, offset, length))
@@ -295,7 +436,11 @@ const FAST_TEXT = new Map<TextDecoderFn, CellDecoder>([
   [decodeIntText, intTextCell],
   [decodeBoolText, boolTextCell],
   [decodeFloatText, floatTextCell],
+  [decodeUtcDateText, utcDateTextCell],
+  [decodeLocalDateText, localDateTextCell],
   [decodeUtcTimestampText, utcTimestampTextCell],
+  [decodeTextIntArray, intArrayTextCell],
+  [decodeTextStringArray, textArrayTextCell],
 ])
 
 const FAST_BINARY = new Map<BinaryDecoderFn, CellDecoder>([

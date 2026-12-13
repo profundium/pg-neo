@@ -29,4 +29,4 @@ export {
   PROTOCOL_VERSION_3_2,
   SSL_REQUEST_CODE,
 } from './protocol-version.js'
-export { FrameReader, type FrameReaderOptions } from './reader.js'
+export { FrameReader, type FrameReaderOptions, validateDataRowPayload } from './reader.js'
