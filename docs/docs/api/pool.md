@@ -10,34 +10,35 @@ Bounded connection pool built around an O(1) doubly-linked `WaitQueue`, direct w
 
 Extends `ConnectionConfig` with:
 
-| Option                   | Type                      | Default      | Description                                                               |
-| :----------------------- | :------------------------ | :----------- | :------------------------------------------------------------------------ |
-| `max`                    | `number`                  | `10`         | Maximum total open and connecting slots                                   |
-| `min`                    | `number`                  | `0`          | Target idle warm slots maintained while pool is open                      |
-| `acquireTimeoutMs`       | `number`                  | `30_000`     | Max wait for checkout before `PoolError('ACQUIRE_TIMEOUT')`               |
-| `idleTimeoutMs`          | `number`                  | `30_000`     | Closes idle slots above `min` after inactivity                            |
-| `maxLifetimeMs`          | `number`                  | `0`          | Max lifetime per connection (`0` disables rotation)                       |
-| `maxLifetimeJitter`      | `number`                  | `0.1`        | Spread factor clamped to `[0, 0.5]` preventing thundering-herd reconnects |
-| `idleStrategy`           | `'lifo' \| 'fifo'`        | `'lifo'`     | Reuse warm cache-hot slots (`'lifo'`) or spread load (`'fifo'`)           |
-| `maxWaitingClients`      | `number`                  | `1024`       | Bounded waiter capacity before `PoolError('POOL_EXHAUSTED')`              |
-| `dirtyTransactionPolicy` | `'rollback' \| 'destroy'` | `'rollback'` | Action when a released client has `txStatus !== 'I'`                      |
-| `healthCheckIntervalMs`  | `number`                  | `0`          | Background probe interval (`0` disables)                                  |
-| `testOnBorrow`           | `boolean`                 | `false`      | Validates slot readiness before handing it to a caller                    |
-| `allowExitOnIdle`        | `boolean`                 | `true`       | Calls `.unref()` on idle sockets so Node.js exits cleanly                 |
-| `hooks`                  | `PoolHooks`               | —            | Acquisition, release, connect, error lifecycle callbacks                  |
-| `connectionHooks`        | `ConnectionHooks`         | —            | Passed down to every underlying `Connection`                              |
+| Option                   | Type                      | Default      | Description                                                                                                                             |
+| :----------------------- | :------------------------ | :----------- | :-------------------------------------------------------------------------------------------------------------------------------------- |
+| `max`                    | `number`                  | `10`         | Maximum total open and connecting slots                                                                                                 |
+| `min`                    | `number`                  | `0`          | Target idle warm slots maintained while pool is open                                                                                    |
+| `acquireTimeoutMs`       | `number`                  | `30_000`     | Max wait for checkout before `PoolError('ACQUIRE_TIMEOUT')`                                                                             |
+| `idleTimeoutMs`          | `number`                  | `30_000`     | Closes idle slots above `min` after inactivity                                                                                          |
+| `maxLifetimeMs`          | `number`                  | `0`          | Max lifetime per connection (`0` disables rotation)                                                                                     |
+| `maxLifetimeJitter`      | `number`                  | `0.1`        | Spread factor clamped to `[0, 0.5]` preventing thundering-herd reconnects                                                               |
+| `idleStrategy`           | `'lifo' \| 'fifo'`        | `'lifo'`     | Reuse warm cache-hot slots (`'lifo'`) or spread load (`'fifo'`)                                                                         |
+| `maxWaitingClients`      | `number`                  | `1024`       | Bounded waiter capacity before `PoolError('POOL_EXHAUSTED')`                                                                            |
+| `dirtyTransactionPolicy` | `'rollback' \| 'destroy'` | `'rollback'` | Action when a released client has `txStatus !== 'I'`                                                                                    |
+| `healthCheckIntervalMs`  | `number`                  | `0`          | Background probe interval (`0` disables)                                                                                                |
+| `testOnBorrow`           | `boolean`                 | `false`      | Validates slot readiness before handing it to a caller                                                                                  |
+| `allowExitOnIdle`        | `boolean`                 | `true`       | Calls `.unref()` on idle sockets so Node.js exits cleanly                                                                               |
+| `multiplexQueries`       | `boolean`                 | `false`      | Shares established connections across eligible autocommit `pool.query()` calls up to `maxQueueDepth` when `queryTimeoutMs` is not `> 0` |
+| `hooks`                  | `PoolHooks`               | —            | Acquisition, release, connect, error lifecycle callbacks                                                                                |
+| `connectionHooks`        | `ConnectionHooks`         | —            | Passed down to every underlying `Connection`                                                                                            |
 
 ### `Pool` Methods & `PoolClient`
 
-| Method                  | Signature                                                                                                 | Behavior                                                                                    |
-| :---------------------- | :-------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------ |
-| `connect`               | `connect(signal?: AbortSignal): Promise<PoolClient>`                                                      | Checks out an exclusive `PoolClient`                                                        |
-| `query`                 | `query<T>(sqlOrRequest: string \| QueryRequest<T>, values?: readonly unknown[]): Promise<QueryResult<T>>` | Borrows a slot, runs the query, releases in `finally`                                       |
-| `pipeline`              | `pipeline<T>(requests: T, options?: PipelineOptions)`                                                     | Runs an atomic or coalesced pipeline on one checked-out slot                                |
-| `tx`                    | `tx<R>(fn: (tx: Transaction) => Promise<R>, options?: TransactionOptions): Promise<R>`                    | Opens `BEGIN`, invokes `fn`, commits or rolls back, with optional retries                   |
-| `stats`                 | `stats(): PoolStats`                                                                                      | Snapshot of `total`, `idle`, `active`, `waiting`, `pendingCreates`, and cumulative counters |
-| `end` / `close`         | `end(): Promise<void>` / `close(): Promise<void>`                                                         | Drains active clients/waiters and closes all underlying connections                         |
-| `[Symbol.asyncDispose]` | `[Symbol.asyncDispose](): Promise<void>`                                                                  | Delegates to `close()`                                                                      |
+| Method                  | Signature                                                                                                 | Behavior                                                                                                            |
+| :---------------------- | :-------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------ |
+| `connect`               | `connect(signal?: AbortSignal): Promise<PoolClient>`                                                      | Checks out an exclusive `PoolClient`                                                                                |
+| `query`                 | `query<T>(sqlOrRequest: string \| QueryRequest<T>, values?: readonly unknown[]): Promise<QueryResult<T>>` | Borrows an exclusive slot (or dispatches onto a shared established lane when `multiplexQueries: true` and eligible) |
+| `pipeline`              | `pipeline<T>(requests: T, options?: PipelineOptions)`                                                     | Runs an atomic or coalesced pipeline on one checked-out slot                                                        |
+| `tx`                    | `tx<R>(fn: (tx: Transaction) => Promise<R>, options?: TransactionOptions): Promise<R>`                    | Opens `BEGIN`, invokes `fn`, commits or rolls back, with optional retries                                           |
+| `stats`                 | `stats(): PoolStats`                                                                                      | Snapshot of `total`, `idle`, `active`, `waiting`, `pendingCreates`, and cumulative counters                         |
+| `end` / `close`         | `end(): Promise<void>` / `close(): Promise<void>`                                                         | Drains active clients/waiters and closes all underlying connections                                                 |
+| `[Symbol.asyncDispose]` | `[Symbol.asyncDispose](): Promise<void>`                                                                  | Delegates to `close()`                                                                                              |
 
 `PoolClient` exposes `Connection`'s `query`, `pipeline`, `cursor`, and `stream`, adds `tx`, and provides underlying connection state via `client.connection` (`client.connection.state`, `client.connection.txStatus`), plus:
 

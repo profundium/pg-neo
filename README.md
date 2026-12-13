@@ -8,7 +8,7 @@ TypeScript PostgreSQL driver for Node.js `>= 20.19.0` implementing wire protocol
 
 `pg-neo` separates the two responsibilities:
 
-1. **Native core (`pg-neo`)**: removes global parser mutation (`TypeRegistry` presets `'pg8'` and `'modern'`), bounds prepared-statement memory per connection (`prepare: { max: 256 }` with `Close('S')` eviction and PgBouncer `26000`/`42P05` fallback), coalesces batches into one socket write (`pipeline()`), adds `tx()` with `savepoint()` and retries on `40001`/`40P01`, and enforces explicit memory caps (`maxRows`, `maxResultBytes`, `maxQueueDepth`).
+1. **Native core (`pg-neo`)**: removes global parser mutation (`TypeRegistry` presets `'pg8'` and `'modern'`), bounds prepared-statement memory per connection (`prepare: { max: 256 }` with `Close('S')` eviction and PgBouncer `26000`/`42P05` fallback), decodes rows directly from wire buffers via `RowDecoder` and `CellDecoder`s, supports implicit extended-query pipelining alongside `pipeline()` batches and opt-in `Pool` `multiplexQueries`, adds `tx()` with `savepoint()` and retries on `40001`/`40P01`, and enforces explicit memory caps (`maxRows`, `maxResultBytes`, `maxQueueDepth`).
 2. **Compatibility layer (`@pg-neo/compat`)**: preserves `pg` v8 `Client`, `Pool`, `Query`, `Cursor`, `QueryStream`, `Submittable`, `TypeOverrides`, and callback/promise contracts for gradual migration and ORM adapters (Drizzle, Kysely, Knex).
 
 ## Quick start
@@ -80,6 +80,28 @@ const [profile, metrics] = await conn.pipeline([
 | `@pg-neo/protocol`          | `FrameReader`, `BorrowedDataRow`, `MessageEncoder`, wire v3.0 / v3.2 framing                          | `.`                                                                                               |
 | `@pg-neo/types`             | Immutable `TypeRegistry`, `'pg8'` & `'modern'` presets, `DataView` binary codecs                      | `.`                                                                                               |
 | `@pg-neo/connection-string` | Multi-host libpq URI, IPv6, Unix socket, and `sslmode` parser                                         | `.`                                                                                               |
+
+## Benchmarks
+
+Measured against local PostgreSQL 16.16 using [benchmarks/run.mjs](./benchmarks/run.mjs) across 5 interleaved rounds (`Node v26.13.1`, `Apple M3 Max`, `tcp:127.0.0.1`, `pool.max=10`, `600ms/round`):
+
+| Workload        | `pg-neo` | `pg-neo` (`multiplexQueries`) | `postgres` |     `pg` |
+| :-------------- | -------: | ----------------------------: | ---------: | -------: |
+| `select1`       | 32,649/s |                      33,377/s |   31,688/s | 32,978/s |
+| `point`         | 25,477/s |                      25,722/s |   24,468/s | 20,266/s |
+| `concurrent100` |    674/s |                       1,413/s |      433/s |    637/s |
+| `pool`          |  1,992/s |                       2,885/s |      789/s |  1,943/s |
+| `rows10k`       |    280/s |                         282/s |      142/s |     95/s |
+| `wide20`        |    618/s |                         605/s |      351/s |    336/s |
+| `arrays`        |  1,505/s |                       1,507/s |    1,014/s |    686/s |
+
+Run the full 12-workload suite locally with:
+
+```bash
+pnpm build && npm --prefix benchmarks install --no-package-lock && node benchmarks/run.mjs
+```
+
+See [benchmarks/README.md](./benchmarks/README.md) and [docs/docs/concepts/performance.md](./docs/docs/concepts/performance.md) for all 12 TCP workloads, Unix domain socket numbers, and methodology.
 
 ## Scope & non-goals (`v0.1.0`)
 
