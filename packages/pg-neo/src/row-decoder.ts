@@ -45,8 +45,8 @@ export class RowDecoder {
     this.clampToFields = options.clampToFields ?? false
 
     // V8 drops incremental `{}` key stores into dictionary mode at 20 properties; seeding
-    // the full shape once per RowDescription keeps wide rows in fast-properties mode (CSP-safe).
-    if (!this.arrayMode && !this.hasProtoColumn && this.names.length >= 20) {
+    // the shape for 20..31-column rows keeps them in fast-properties mode without hurting >=32.
+    if (!this.arrayMode && !this.hasProtoColumn && this.names.length >= 20 && this.names.length < 32) {
       const entries: Array<[string, null]> = new Array(this.names.length)
       for (let i = 0; i < this.names.length; i++) {
         entries[i] = [this.names[i]!, null]
