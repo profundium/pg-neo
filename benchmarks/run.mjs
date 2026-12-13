@@ -1,3 +1,4 @@
+import { writeFileSync } from 'node:fs'
 import { cpus, platform, release } from 'node:os'
 import { resolve } from 'node:path'
 import { performance } from 'node:perf_hooks'
@@ -31,6 +32,7 @@ function parseArgs(argv) {
     poolMax: 10,
     udsDir: '',
     json: false,
+    jsonOut: '',
   }
 
   for (let i = 0; i < argv.length; i++) {
@@ -61,6 +63,8 @@ function parseArgs(argv) {
       opts.udsDir = argv[++i]
     } else if (arg === '--json') {
       opts.json = true
+    } else if (arg === '--json-out' && argv[i + 1]) {
+      opts.jsonOut = argv[++i]
     }
   }
   return opts
@@ -412,6 +416,82 @@ function median(sorted) {
   return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2
 }
 
+function logBinomProb(n, k, prob = 0.5) {
+  // Exact sum in standard IEEE-754 floats for n <= 200
+  let comb = 1
+  for (let i = 1; i <= k; i++) {
+    comb = (comb * (n - k + i)) / i
+  }
+  return comb * prob ** k * (1 - prob) ** (n - k)
+}
+
+function exactSignTestPValue(wins, total) {
+  if (total <= 0) return 1
+  const kMax = Math.min(wins, total - wins)
+  let tail = 0
+  for (let k = 0; k <= kMax; k++) {
+    tail += logBinomProb(total, k)
+  }
+  return Math.min(1, 2 * tail)
+}
+
+function bootstrapMedianRatioCI(ratios, resamples = 2000) {
+  if (ratios.length === 0) return [1, 1]
+  if (ratios.length === 1) return [ratios[0], ratios[0]]
+  let state = 0x9e3779b9
+  const nextInt = (max) => {
+    state ^= state << 13
+    state ^= state >>> 17
+    state ^= state << 5
+    return (state >>> 0) % max
+  }
+  const medians = new Array(resamples)
+  const buf = new Array(ratios.length)
+  for (let r = 0; r < resamples; r++) {
+    for (let i = 0; i < ratios.length; i++) {
+      buf[i] = ratios[nextInt(ratios.length)]
+    }
+    buf.sort((a, b) => a - b)
+    medians[r] = median(buf)
+  }
+  medians.sort((a, b) => a - b)
+  return [
+    Math.round(medians[Math.floor(resamples * 0.025)] * 1000) / 1000,
+    Math.round(medians[Math.floor(resamples * 0.975)] * 1000) / 1000,
+  ]
+}
+
+function comparePaired(aSamples, bSamples) {
+  const rounds = Math.min(aSamples.length, bSamples.length)
+  const ratios = []
+  let wins = 0
+  let nonTied = 0
+  for (let i = 0; i < rounds; i++) {
+    const a = aSamples[i]
+    const b = bSamples[i]
+    if (b > 0) ratios.push(a / b)
+    if (a !== b) {
+      nonTied++
+      if (a > b) wins++
+    }
+  }
+  const sortedRatios = [...ratios].sort((x, y) => x - y)
+  const pValue = exactSignTestPValue(wins, nonTied)
+  return {
+    wins,
+    nonTied,
+    rounds,
+    medianRatio: Math.round(median(sortedRatios) * 1000) / 1000,
+    ci95: bootstrapMedianRatioCI(ratios),
+    pValue,
+  }
+}
+
+function formatPValue(p) {
+  if (p < 0.0001) return p.toExponential(2)
+  return p.toFixed(4)
+}
+
 async function main() {
   const opts = parseArgs(process.argv.slice(2))
   const pgCfg = getPgConfig(opts)
@@ -419,6 +499,7 @@ async function main() {
 
   const drivers = []
   const results = {}
+  const stats = {}
   try {
     for (const name of opts.drivers) {
       drivers.push(await createDriver(name, opts, pgCfg, BENCH_SCHEMA))
@@ -440,12 +521,39 @@ async function main() {
 
       results[suite] = {}
       for (const d of drivers) {
-        const vals = [...samples.get(d.name)].sort((a, b) => a - b)
+        const rawSamples = samples.get(d.name)
+        const vals = [...rawSamples].sort((a, b) => a - b)
         results[suite][d.name] = {
           medianOps: Math.round(median(vals) * 10) / 10,
           minOps: Math.round(vals[0] * 10) / 10,
           maxOps: Math.round(vals[vals.length - 1] * 10) / 10,
+          samples: rawSamples.map((v) => Math.round(v * 10) / 10),
         }
+      }
+
+      const cleanSamples = samples.get('clean')
+      const muxSamples = samples.get('clean-mux')
+      const pgSamples = samples.get('pg')
+      const postgresSamples = samples.get('postgres')
+      const suiteStats = {}
+      if (cleanSamples && pgSamples) {
+        suiteStats.cleanVsPg = comparePaired(cleanSamples, pgSamples)
+      }
+      if (cleanSamples && postgresSamples) {
+        suiteStats.cleanVsPostgres = comparePaired(cleanSamples, postgresSamples)
+      }
+      const bestExtSamples =
+        pgSamples && postgresSamples
+          ? pgSamples.map((v, i) => Math.max(v, postgresSamples[i]))
+          : (pgSamples ?? postgresSamples)
+      if (cleanSamples && bestExtSamples) {
+        suiteStats.cleanVsBestExternal = comparePaired(cleanSamples, bestExtSamples)
+      }
+      if (muxSamples && bestExtSamples) {
+        suiteStats.cleanMuxVsBestExternal = comparePaired(muxSamples, bestExtSamples)
+      }
+      if (Object.keys(suiteStats).length > 0) {
+        stats[suite] = suiteStats
       }
     }
   } finally {
@@ -466,8 +574,13 @@ async function main() {
     durationMs: opts.durationMs,
   }
 
+  const payload = { env, results, stats }
+  if (opts.jsonOut) {
+    writeFileSync(opts.jsonOut, `${JSON.stringify(payload, null, 2)}\n`, 'utf8')
+  }
+
   if (opts.json) {
-    console.log(JSON.stringify({ env, results }, null, 2))
+    console.log(JSON.stringify(payload, null, 2))
     return
   }
 
@@ -481,6 +594,40 @@ async function main() {
   for (const suite of opts.suites) {
     const cols = opts.drivers.map((d) => `${results[suite][d].medianOps.toFixed(1)}/s`)
     console.log(`| ${suite} | ${cols.join(' | ')} |`)
+  }
+
+  const hasBestStats = opts.suites.some((s) => stats[s]?.cleanVsBestExternal)
+  if (hasBestStats) {
+    const hasMux = opts.suites.some((s) => stats[s]?.cleanMuxVsBestExternal)
+    console.log('\nPaired significance vs per-round best external driver (`max(pg, postgres)`):\n')
+    if (hasMux) {
+      console.log(
+        '| Suite | clean ratio | 95% CI | clean wins | clean p | clean-mux ratio | mux wins | mux p |'
+      )
+      console.log('| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |')
+    } else {
+      console.log('| Suite | clean ratio | 95% CI | clean wins | clean p |')
+      console.log('| --- | ---: | --- | ---: | ---: |')
+    }
+    for (const suite of opts.suites) {
+      const c = stats[suite]?.cleanVsBestExternal
+      if (!c) continue
+      const cCols = [
+        `${c.medianRatio.toFixed(2)}x`,
+        `[${c.ci95[0].toFixed(2)}x, ${c.ci95[1].toFixed(2)}x]`,
+        `${c.wins}/${c.rounds}`,
+        formatPValue(c.pValue),
+      ]
+      if (hasMux) {
+        const m = stats[suite]?.cleanMuxVsBestExternal
+        const mCols = m
+          ? [`${m.medianRatio.toFixed(2)}x`, `${m.wins}/${m.rounds}`, formatPValue(m.pValue)]
+          : ['-', '-', '-']
+        console.log(`| ${suite} | ${[...cCols, ...mCols].join(' | ')} |`)
+      } else {
+        console.log(`| ${suite} | ${cCols.join(' | ')} |`)
+      }
+    }
   }
 }
 

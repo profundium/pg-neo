@@ -26,7 +26,10 @@ node benchmarks/run.mjs
 - `--warmup 400`: warmup window before timed rounds
 - `--pool-max 10`: pool size for concurrent workloads
 - `--uds /path/to/socket_dir`: connect over Unix domain socket instead of TCP
-- `--json`: print machine-readable environment metadata and summary metrics
+- `--json`: print machine-readable environment metadata, per-round `samples`, and paired significance statistics
+- `--json-out /path/to/results.json`: write the full JSON report to disk while still printing markdown tables to stdout
+
+For `--drivers clean,...` runs against `pg` and/or `postgres`, the harness also prints a paired significance table comparing `clean` (and `clean-mux`) against each round's best external competitor (`max(pg, postgres)`), reporting median paired speedup, deterministic 95% bootstrap CI (`2,000` resamples), `wins/rounds`, and exact two-sided paired sign-test `p`-values.
 
 ## Workloads
 
