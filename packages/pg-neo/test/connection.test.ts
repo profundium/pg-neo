@@ -1,5 +1,6 @@
-import type { FieldDescription } from '@pg-neo/protocol'
-import { afterEach, describe, expect, it } from 'vitest'
+import net from 'node:net'
+import { BackendTag, type FieldDescription, FrontendTag } from '@pg-neo/protocol'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   AuthenticationError,
   BudgetExceededError,
@@ -8,7 +9,12 @@ import {
   DatabaseError,
   QueryAbortedError,
 } from '../src/index.js'
-import { FakePgServer } from './helpers/fake-pg-server.js'
+import {
+  encodeErrorResponse,
+  FakePgServer,
+  makeEmptyPacket,
+  makePacket,
+} from './helpers/fake-pg-server.js'
 
 function makeField(
   name: string,
@@ -651,5 +657,570 @@ describe('Connection (integration with FakePgServer)', () => {
     const afterTimeout = await conn.query<{ v: number }>('SELECT RECOVERY')
     expect(afterTimeout.rows).toEqual([{ v: 123 }])
     expect(server.cancelRequests.length).toBeGreaterThanOrEqual(1)
+  })
+})
+
+function buildStartupResponse(): Buffer {
+  const key = Buffer.allocUnsafe(8)
+  key.writeInt32BE(1234, 0)
+  key.writeInt32BE(5678, 4)
+  return Buffer.concat([
+    makePacket(BackendTag.Authentication, Buffer.alloc(4)),
+    makePacket(BackendTag.ParameterStatus, Buffer.from('client_encoding\0UTF8\0')),
+    makePacket(BackendTag.BackendKeyData, key),
+    makePacket(BackendTag.ReadyForQuery, Buffer.from('I')),
+  ])
+}
+
+function encodeTextDataRow(values: string[]): Buffer {
+  const parts: Buffer[] = [Buffer.allocUnsafe(2)]
+  parts[0]!.writeInt16BE(values.length, 0)
+  for (const val of values) {
+    const b = Buffer.from(val, 'utf8')
+    const len = Buffer.allocUnsafe(4)
+    len.writeInt32BE(b.byteLength, 0)
+    parts.push(len, b)
+  }
+  return makePacket(BackendTag.DataRow, Buffer.concat(parts))
+}
+
+function encodeSimpleFieldRowDesc(name: string): Buffer {
+  const nameBuf = Buffer.from(`${name}\0`)
+  const meta = Buffer.allocUnsafe(18)
+  meta.writeInt32BE(0, 0)
+  meta.writeInt16BE(1, 4)
+  meta.writeInt32BE(23, 6)
+  meta.writeInt16BE(4, 10)
+  meta.writeInt32BE(-1, 12)
+  meta.writeInt16BE(0, 16)
+  const count = Buffer.allocUnsafe(2)
+  count.writeInt16BE(1, 0)
+  return makePacket(BackendTag.RowDescription, Buffer.concat([count, nameBuf, meta]))
+}
+
+function parseFrontendFrames(
+  buf: Buffer,
+  startupDone: boolean
+): {
+  startupDone: boolean
+  frames: Array<{ tag: number; payload: Buffer }>
+  rest: Buffer
+} {
+  let off = 0
+  let done = startupDone
+  const frames: Array<{ tag: number; payload: Buffer }> = []
+
+  if (!done) {
+    if (buf.byteLength < 4) return { startupDone: false, frames, rest: buf }
+    const len = buf.readInt32BE(0)
+    if (buf.byteLength < len) return { startupDone: false, frames, rest: buf }
+    done = true
+    off = len
+  }
+
+  while (off + 5 <= buf.byteLength) {
+    const tag = buf[off]!
+    const len = buf.readInt32BE(off + 1)
+    if (off + 1 + len > buf.byteLength) break
+    frames.push({ tag, payload: buf.subarray(off + 5, off + 1 + len) })
+    off += 1 + len
+  }
+
+  return { startupDone: done, frames, rest: buf.subarray(off) }
+}
+
+describe('Connection implicit pipelining and protocol safety regressions', () => {
+  const cleanups: Array<() => Promise<void>> = []
+
+  afterEach(async () => {
+    while (cleanups.length > 0) {
+      await cleanups.pop()!()
+    }
+  })
+
+  async function startRawMockServer(
+    onFrames: (
+      sock: net.Socket,
+      frames: Array<{ tag: number; payload: Buffer }>
+    ) => void | Promise<void>
+  ): Promise<{ port: number; sockets: Set<net.Socket> }> {
+    const sockets = new Set<net.Socket>()
+    const srv = net.createServer((sock) => {
+      sockets.add(sock)
+      sock.on('close', () => sockets.delete(sock))
+      sock.on('error', () => {})
+      let buf: Buffer = Buffer.alloc(0)
+      let startupDone = false
+      sock.on('data', (chunk: Buffer) => {
+        buf = Buffer.concat([buf, chunk])
+        const wasStartup = startupDone
+        const parsed = parseFrontendFrames(buf, startupDone)
+        buf = Buffer.from(parsed.rest)
+        startupDone = parsed.startupDone
+        if (!wasStartup && startupDone) {
+          sock.write(buildStartupResponse())
+        }
+        if (parsed.frames.length > 0) {
+          void onFrames(sock, parsed.frames)
+        }
+      })
+    })
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', () => resolve()))
+    const addr = srv.address() as net.AddressInfo
+    cleanups.push(async () => {
+      for (const s of sockets) s.destroy()
+      await new Promise<void>((resolve) => srv.close(() => resolve()))
+    })
+    return { port: addr.port, sockets }
+  }
+
+  async function startHelperServer(
+    options?: ConstructorParameters<typeof FakePgServer>[0]
+  ): Promise<{
+    server: FakePgServer
+    port: number
+    connect: (cfg?: Record<string, unknown>) => Promise<Connection>
+  }> {
+    const server = new FakePgServer(options)
+    const port = await server.start()
+    const conns: Connection[] = []
+    cleanups.push(async () => {
+      while (conns.length > 0) {
+        await conns
+          .pop()!
+          .close()
+          .catch(() => {})
+      }
+      await server.close()
+    })
+    return {
+      server,
+      port,
+      connect: async (cfg = {}) => {
+        const conn = await Connection.connect({
+          host: '127.0.0.1',
+          port,
+          user: 'alice',
+          database: 'mydb',
+          sslmode: 'disable',
+          ...cfg,
+        })
+        conns.push(conn)
+        return conn
+      },
+    }
+  }
+
+  it('pipelines concurrent extended queries implicitly and isolates per-query errors', async () => {
+    const { server, connect } = await startHelperServer({
+      onDescribe: () => ({ fields: [makeField('v', 23)] }),
+      onQuery: (ctx) => {
+        if (ctx.sql.includes('FAIL')) {
+          return { error: { code: '22012', message: 'division by zero' } }
+        }
+        const num = ctx.sql.match(/\d+/)?.[0] ?? '0'
+        return { fields: [makeField('v', 23)], rows: [[num]], command: 'SELECT 1' }
+      },
+    })
+    const conn = await connect()
+
+    const results = await Promise.allSettled([
+      conn.query<{ v: number }>('SELECT 1 AS FAIL'),
+      conn.query<{ v: number }>('SELECT 2'),
+      conn.query<{ v: number }>('SELECT 3'),
+    ])
+
+    expect(results[0]?.status).toBe('rejected')
+    if (results[0]?.status === 'rejected') {
+      expect(results[0].reason).toBeInstanceOf(DatabaseError)
+      expect((results[0].reason as DatabaseError).code).toBe('22012')
+    }
+    expect(results[1]).toMatchObject({ status: 'fulfilled', value: { rows: [{ v: 2 }] } })
+    expect(results[2]).toMatchObject({ status: 'fulfilled', value: { rows: [{ v: 3 }] } })
+    expect(server.messages.filter((m) => m.tag === 'S').length).toBe(3)
+  })
+
+  it('keeps AbortSignal and timeoutMs queries as non-pipelined barriers', async () => {
+    let releaseFirst!: () => void
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve
+    })
+    const executedSql: string[] = []
+    const { connect } = await startHelperServer({
+      onDescribe: () => ({ fields: [makeField('v', 23)] }),
+      onQuery: async (ctx) => {
+        executedSql.push(ctx.sql)
+        if (ctx.sql.includes('FIRST')) {
+          await firstGate
+        }
+        return { fields: [makeField('v', 23)], rows: [['1']], command: 'SELECT 1' }
+      },
+    })
+    const conn = await connect()
+
+    const p1 = conn.query('SELECT FIRST')
+    await vi.waitFor(() => {
+      expect(executedSql).toContain('SELECT FIRST')
+    })
+
+    const ac = new AbortController()
+    const p2 = conn.query({ text: 'SELECT ABORTED_BARRIER', signal: ac.signal })
+    const p3 = conn.query('SELECT AFTER_BARRIER')
+    ac.abort('stop')
+
+    await expect(p2).rejects.toSatisfy(
+      (err: unknown) => err instanceof QueryAbortedError && err.outcome === 'not-sent'
+    )
+    releaseFirst()
+    await expect(p1).resolves.toMatchObject({ rows: [{ v: 1 }] })
+    await expect(p3).resolves.toMatchObject({ rows: [{ v: 1 }] })
+    expect(executedSql).not.toContain('SELECT ABORTED_BARRIER')
+    expect(executedSql).toEqual(['SELECT FIRST', 'SELECT AFTER_BARRIER'])
+  })
+
+  it('enforces maxQueueDepth across inflight and queued pipelined queries', async () => {
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let seen = 0
+    const { connect } = await startHelperServer({
+      onDescribe: () => ({ fields: [makeField('v', 23)] }),
+      onQuery: async () => {
+        seen++
+        await gate
+        return { fields: [makeField('v', 23)], rows: [['1']], command: 'SELECT 1' }
+      },
+    })
+    const conn = await connect({ maxQueueDepth: 2 })
+
+    const p1 = conn.query('SELECT 1')
+    const p2 = conn.query('SELECT 2')
+    const p3 = conn.query('SELECT 3')
+
+    await vi.waitFor(() => {
+      expect(seen).toBeGreaterThanOrEqual(1)
+    })
+
+    await expect(conn.query('SELECT 4')).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof BudgetExceededError && err.code === 'MAX_QUEUE_DEPTH_EXCEEDED'
+    )
+
+    release()
+    await Promise.all([p1, p2, p3])
+  })
+
+  it('rejects all active and inflight pipelined queries when socket closes unexpectedly', async () => {
+    const syncCount = { value: 0 }
+    const { port, sockets } = await startRawMockServer((sock, frames) => {
+      for (const frame of frames) {
+        if (frame.tag === FrontendTag.Sync) {
+          syncCount.value++
+        }
+      }
+      if (syncCount.value >= 3) {
+        sock.destroy()
+      }
+    })
+
+    const conn = await Connection.connect({
+      host: '127.0.0.1',
+      port,
+      user: 'alice',
+      database: 'mydb',
+      sslmode: 'disable',
+    })
+    cleanups.push(() => conn.close().catch(() => {}))
+
+    const results = await Promise.allSettled([
+      conn.query('SELECT 1'),
+      conn.query('SELECT 2'),
+      conn.query('SELECT 3'),
+    ])
+
+    for (const r of results) {
+      expect(r.status).toBe('rejected')
+      if (r.status === 'rejected') {
+        expect(r.reason).toBeInstanceOf(ConnectionError)
+        expect((r.reason as ConnectionError).code).toBe('CONNECTION_CLOSED')
+        expect((r.reason as ConnectionError).outcome).toBe('unknown')
+      }
+    }
+    expect(sockets.size).toBe(0)
+  })
+
+  it('BLOCK-1: does not retry failed INSERT when coalesced ROLLBACK resets txStatus to I in the same chunk', async () => {
+    let parseCount = 0
+    let syncsSeen = 0
+    const { port } = await startRawMockServer((sock, frames) => {
+      for (const f of frames) {
+        if (f.tag === FrontendTag.Parse) parseCount++
+        if (f.tag === FrontendTag.Sync) syncsSeen++
+      }
+      if (syncsSeen === 2) {
+        sock.write(
+          Buffer.concat([
+            makeEmptyPacket(BackendTag.ParseComplete),
+            makePacket(BackendTag.ParameterDescription, Buffer.alloc(2)),
+            makeEmptyPacket(BackendTag.NoData),
+            encodeErrorResponse({ code: '26000', message: 'prepared statement does not exist' }),
+            makePacket(BackendTag.ReadyForQuery, Buffer.from('E')),
+            makeEmptyPacket(BackendTag.ParseComplete),
+            makePacket(BackendTag.ParameterDescription, Buffer.alloc(2)),
+            makeEmptyPacket(BackendTag.NoData),
+            makeEmptyPacket(BackendTag.BindComplete),
+            makePacket(BackendTag.CommandComplete, Buffer.from('ROLLBACK\0')),
+            makePacket(BackendTag.ReadyForQuery, Buffer.from('I')),
+          ])
+        )
+      }
+    })
+
+    const conn = await Connection.connect({
+      host: '127.0.0.1',
+      port,
+      user: 'alice',
+      database: 'mydb',
+      sslmode: 'disable',
+    })
+    cleanups.push(() => conn.close().catch(() => {}))
+
+    const [insertRes, rollbackRes] = await Promise.allSettled([
+      conn.query('INSERT INTO items VALUES (1)'),
+      conn.query('ROLLBACK'),
+    ])
+
+    expect(insertRes.status).toBe('rejected')
+    if (insertRes.status === 'rejected') {
+      expect(insertRes.reason).toBeInstanceOf(DatabaseError)
+      expect((insertRes.reason as DatabaseError).code).toBe('26000')
+    }
+    expect(rollbackRes).toMatchObject({ status: 'fulfilled', value: { command: 'ROLLBACK' } })
+    expect(parseCount).toBe(2)
+    expect(conn.txStatus).toBe('I')
+  })
+
+  it('retries both auto-prepared pipelined queries after PgBouncer 26000 error in ReadyForQuery(I)', async () => {
+    let extendedSyncs = 0
+    let simpleQueries = 0
+    const { port } = await startRawMockServer((sock, frames) => {
+      for (const f of frames) {
+        if (f.tag === FrontendTag.Sync) {
+          extendedSyncs++
+          if (extendedSyncs <= 2) {
+            sock.write(
+              Buffer.concat([
+                makeEmptyPacket(BackendTag.ParseComplete),
+                makePacket(BackendTag.ParameterDescription, Buffer.alloc(2)),
+                makeEmptyPacket(BackendTag.NoData),
+                encodeErrorResponse({
+                  code: '26000',
+                  message: 'prepared statement "s" does not exist',
+                }),
+                makePacket(BackendTag.ReadyForQuery, Buffer.from('I')),
+              ])
+            )
+          }
+        } else if (f.tag === FrontendTag.Query) {
+          simpleQueries++
+          sock.write(
+            Buffer.concat([
+              encodeSimpleFieldRowDesc('v'),
+              encodeTextDataRow([String(simpleQueries * 10)]),
+              makePacket(BackendTag.CommandComplete, Buffer.from('SELECT 1\0')),
+              makePacket(BackendTag.ReadyForQuery, Buffer.from('I')),
+            ])
+          )
+        }
+      }
+    })
+
+    const conn = await Connection.connect({
+      host: '127.0.0.1',
+      port,
+      user: 'alice',
+      database: 'mydb',
+      sslmode: 'disable',
+    })
+    cleanups.push(() => conn.close().catch(() => {}))
+
+    const [r1, r2] = await Promise.all([
+      conn.query<{ v: number }>('SELECT 1'),
+      conn.query<{ v: number }>('SELECT 2'),
+    ])
+
+    expect(simpleQueries).toBe(2)
+    expect(r1.rows).toEqual([{ v: 10 }])
+    expect(r2.rows).toEqual([{ v: 20 }])
+  })
+
+  it('BLOCK-2: isolates COPY FROM STDIN in both simple and extended modes without pipelining subsequent queries', async () => {
+    for (const prepare of [false, true] as const) {
+      const seenTags: number[] = []
+      let inCopy: 'simple' | 'extended' | null = null
+      let inError = false
+      const { port } = await startRawMockServer((sock, frames) => {
+        for (const f of frames) {
+          seenTags.push(f.tag)
+          if (inCopy !== null) {
+            if (f.tag === FrontendTag.CopyFail) {
+              const mode = inCopy
+              inCopy = null
+              inError = true
+              sock.write(
+                encodeErrorResponse({ code: '57014', message: 'COPY FROM STDIN is not supported' })
+              )
+              if (mode === 'simple') {
+                inError = false
+                sock.write(makePacket(BackendTag.ReadyForQuery, Buffer.from('I')))
+              }
+            }
+            continue
+          }
+          if (f.tag === FrontendTag.Sync) {
+            inError = false
+            sock.write(makePacket(BackendTag.ReadyForQuery, Buffer.from('I')))
+            continue
+          }
+          if (inError) continue
+          if (f.tag === FrontendTag.Query) {
+            const sql = f.payload.toString('utf8', 0, f.payload.byteLength - 1)
+            if (sql.toUpperCase().startsWith('COPY')) {
+              inCopy = 'simple'
+              sock.write(makePacket(BackendTag.CopyInResponse, Buffer.from([0, 0, 0])))
+            } else {
+              sock.write(
+                Buffer.concat([
+                  encodeSimpleFieldRowDesc('v'),
+                  encodeTextDataRow(['99']),
+                  makePacket(BackendTag.CommandComplete, Buffer.from('SELECT 1\0')),
+                  makePacket(BackendTag.ReadyForQuery, Buffer.from('I')),
+                ])
+              )
+            }
+          } else if (f.tag === FrontendTag.Execute) {
+            const isCopy = seenTags.filter((t) => t === FrontendTag.Execute).length === 1
+            if (isCopy) {
+              inCopy = 'extended'
+              sock.write(
+                Buffer.concat([
+                  makeEmptyPacket(BackendTag.ParseComplete),
+                  makePacket(BackendTag.ParameterDescription, Buffer.alloc(2)),
+                  makeEmptyPacket(BackendTag.NoData),
+                  makeEmptyPacket(BackendTag.BindComplete),
+                  makePacket(BackendTag.CopyInResponse, Buffer.from([0, 0, 0])),
+                ])
+              )
+            } else {
+              sock.write(
+                Buffer.concat([
+                  makeEmptyPacket(BackendTag.ParseComplete),
+                  makePacket(BackendTag.ParameterDescription, Buffer.alloc(2)),
+                  encodeSimpleFieldRowDesc('v'),
+                  makeEmptyPacket(BackendTag.BindComplete),
+                  encodeTextDataRow(['99']),
+                  makePacket(BackendTag.CommandComplete, Buffer.from('SELECT 1\0')),
+                ])
+              )
+            }
+          }
+        }
+      })
+
+      const conn = await Connection.connect({
+        host: '127.0.0.1',
+        port,
+        user: 'alice',
+        database: 'mydb',
+        sslmode: 'disable',
+      })
+      cleanups.push(() => conn.close().catch(() => {}))
+
+      const [copyRes, s2, s3] = await Promise.allSettled([
+        conn.query({ text: 'COPY items FROM STDIN', prepare }),
+        conn.query<{ v: number }>({ text: 'SELECT 2', prepare }),
+        conn.query<{ v: number }>({ text: 'SELECT 3', prepare }),
+      ])
+
+      expect(copyRes.status).toBe('rejected')
+      if (copyRes.status === 'rejected') {
+        expect(copyRes.reason).toBeInstanceOf(DatabaseError)
+      }
+      expect(s2).toMatchObject({ status: 'fulfilled', value: { rows: [{ v: 99 }] } })
+      expect(s3).toMatchObject({ status: 'fulfilled', value: { rows: [{ v: 99 }] } })
+
+      const copyFailIdx = seenTags.indexOf(FrontendTag.CopyFail)
+      expect(copyFailIdx).toBeGreaterThan(-1)
+      if (!prepare) {
+        expect(seenTags.filter((t) => t === FrontendTag.Sync)).toHaveLength(0)
+      } else {
+        // Extended COPY sends Sync after CopyFail, and SELECT 2 only arrives after COPY settles
+        expect(seenTags[copyFailIdx + 1]).toBe(FrontendTag.Sync)
+      }
+    }
+  })
+
+  it('HIGH-5: rejects conn.cancel() while pipelined queries are in flight', async () => {
+    let syncsSeen = 0
+    let activeSock: net.Socket | undefined
+    const { port } = await startRawMockServer((sock, frames) => {
+      activeSock = sock
+      for (const f of frames) {
+        if (f.tag === FrontendTag.Sync) syncsSeen++
+      }
+    })
+
+    const conn = await Connection.connect({
+      host: '127.0.0.1',
+      port,
+      user: 'alice',
+      database: 'mydb',
+      sslmode: 'disable',
+    })
+    cleanups.push(() => conn.close().catch(() => {}))
+
+    const p1 = conn.query('SELECT 1')
+    const p2 = conn.query('SELECT 2')
+
+    await vi.waitFor(() => {
+      expect(syncsSeen).toBe(2)
+    })
+
+    await expect(conn.cancel()).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof ConnectionError &&
+        err.code === 'CONNECTION_FAILED' &&
+        err.outcome === 'not-sent'
+    )
+
+    const reply = Buffer.concat([
+      makeEmptyPacket(BackendTag.ParseComplete),
+      makePacket(BackendTag.ParameterDescription, Buffer.alloc(2)),
+      encodeSimpleFieldRowDesc('v'),
+      makeEmptyPacket(BackendTag.BindComplete),
+      encodeTextDataRow(['7']),
+      makePacket(BackendTag.CommandComplete, Buffer.from('SELECT 1\0')),
+      makePacket(BackendTag.ReadyForQuery, Buffer.from('I')),
+    ])
+    activeSock!.write(Buffer.concat([reply, reply]))
+
+    await expect(p1).resolves.toMatchObject({ rows: [{ v: 7 }] })
+    await expect(p2).resolves.toMatchObject({ rows: [{ v: 7 }] })
+  })
+
+  it('MEDIUM-7: handles empty SQL string caching and pending cleanup cleanly', async () => {
+    const { server, connect } = await startHelperServer({
+      onDescribe: () => ({}),
+      onQuery: () => ({ emptyQuery: true }),
+    })
+    const conn = await connect()
+
+    const r1 = await conn.query('')
+    const r2 = await conn.query('')
+    expect(r1).toMatchObject({ command: '', rowCount: 0, rows: [] })
+    expect(r2).toMatchObject({ command: '', rowCount: 0, rows: [] })
+    // Second empty query reused the prepared statement cache without sending another Parse
+    expect(server.messages.filter((m) => m.tag === 'P')).toHaveLength(1)
   })
 })
