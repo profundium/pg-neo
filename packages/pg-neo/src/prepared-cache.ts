@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto'
 import type { FieldDescription } from '@pg-neo/protocol'
 import type { WireFormat } from '@pg-neo/types'
+import type { RowDecoder } from './row-decoder.js'
 
 /** Cached server-side prepared statement metadata. */
 export interface PreparedStatementEntry {
@@ -11,6 +12,9 @@ export interface PreparedStatementEntry {
   fields: readonly FieldDescription[]
   resultFormats: readonly WireFormat[]
   pending?: boolean | undefined
+  zeroParamPayload?: Buffer | undefined
+  pipelinableSql?: boolean | undefined
+  rowDecoder?: RowDecoder | undefined
 }
 
 /**

@@ -1519,4 +1519,39 @@ describe('Connection implicit pipelining and protocol safety regressions', () =>
     )
     expect(conn.txStatus).toBe('I')
   })
+
+  it('does not retry non-plan-change 0A000 feature_not_supported errors', async () => {
+    let execCount = 0
+    const { port } = await startRawMockServer((sock, frames) => {
+      if (frames.some((f) => f.tag === FrontendTag.Sync)) {
+        execCount++
+        sock.write(
+          Buffer.concat([
+            makeEmptyPacket(BackendTag.ParseComplete),
+            makePacket(BackendTag.ParameterDescription, Buffer.alloc(2)),
+            makeEmptyPacket(BackendTag.NoData),
+            encodeErrorResponse({
+              code: '0A000',
+              message: 'CROSS-database references are not implemented',
+            }),
+            makePacket(BackendTag.ReadyForQuery, Buffer.from('I')),
+          ])
+        )
+      }
+    })
+
+    const conn = await Connection.connect({
+      host: '127.0.0.1',
+      port,
+      user: 'alice',
+      database: 'mydb',
+      sslmode: 'disable',
+    })
+    cleanups.push(() => conn.close().catch(() => {}))
+
+    await expect(conn.query('INSERT INTO other_db.t VALUES (1)')).rejects.toSatisfy(
+      (err: unknown) => err instanceof DatabaseError && err.code === '0A000'
+    )
+    expect(execCount).toBe(1)
+  })
 })

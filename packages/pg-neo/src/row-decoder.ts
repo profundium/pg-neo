@@ -43,6 +43,16 @@ export class RowDecoder {
     )
     this.arrayMode = options.rowMode === 'array'
     this.clampToFields = options.clampToFields ?? false
+
+    // V8 drops incremental `{}` key stores into dictionary mode at 20 properties; seeding
+    // the full shape once per RowDescription keeps wide rows in fast-properties mode (CSP-safe).
+    if (!this.arrayMode && !this.hasProtoColumn && this.names.length >= 20) {
+      const entries: Array<[string, null]> = new Array(this.names.length)
+      for (let i = 0; i < this.names.length; i++) {
+        entries[i] = [this.names[i]!, null]
+      }
+      Object.fromEntries(entries)
+    }
   }
 
   decode(row: BorrowedDataRow): unknown {

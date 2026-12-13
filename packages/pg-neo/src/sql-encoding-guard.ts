@@ -16,9 +16,11 @@ export function isSupportedClientEncoding(encoding: string): boolean {
 
 /** Looks like a multi-statement SQL string (ignoring trailing whitespace/semicolon). */
 export function hasMultipleStatements(sql: string): boolean {
+  const semi = sql.indexOf(';')
+  if (semi === -1) return false
   const trimmed = sql.trim()
-  const semi = trimmed.indexOf(';')
-  return semi !== -1 && semi < trimmed.length - 1
+  const trimmedSemi = trimmed.indexOf(';')
+  return trimmedSemi !== -1 && trimmedSemi < trimmed.length - 1
 }
 
 function stripSqlCommentsAndLiterals(sql: string): { stripped: string; literals: string[] } {

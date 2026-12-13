@@ -96,9 +96,9 @@ export interface PoolStats {
 interface Waiter {
   node: WaitQueueNode<Waiter> | undefined
   signal: AbortSignal | undefined
-  resolve: (client: PoolClient) => void
+  resolve: (entry: PooledEntry) => void
   reject: (error: Error) => void
-  cleanup: () => void
+  cleanup: (() => void) | undefined
   settled: boolean
 }
 
@@ -119,8 +119,7 @@ function validateNonNegativeInt(name: string, value: number): void {
 const AUTOCOMMIT_STATEMENT_RE = /^\s*(?:select|with|insert|update|delete|values|table)\b/i
 
 interface SharedLane {
-  client?: PoolClient | undefined
-  connection?: Connection | undefined
+  entry?: PooledEntry | undefined
   inflight: number
 }
 
@@ -321,6 +320,11 @@ export class Pool implements AsyncDisposable, PoolReleaseHost {
   }
 
   private async connectInternal(signal?: AbortSignal): Promise<PoolClient> {
+    const entry = await this.connectEntryInternal(signal)
+    return new PoolClient(this, entry)
+  }
+
+  private async connectEntryInternal(signal?: AbortSignal): Promise<PooledEntry> {
     if (this.closed) {
       throw new PoolError('POOL_CLOSED', 'Cannot acquire client from a closed Pool')
     }
@@ -340,7 +344,7 @@ export class Pool implements AsyncDisposable, PoolReleaseHost {
           continue
         }
       }
-      return this.activateIdleEntry(entry)
+      return this.activateEntry(entry)
     }
 
     // 2. If capacity allows, dial a new physical connection
@@ -356,7 +360,7 @@ export class Pool implements AsyncDisposable, PoolReleaseHost {
       )
     }
 
-    return new Promise<PoolClient>((resolve, reject) => {
+    return new Promise<PooledEntry>((resolve, reject) => {
       let timer: ReturnType<typeof setTimeout> | undefined
       const waiter: Waiter = {
         node: undefined,
@@ -364,28 +368,20 @@ export class Pool implements AsyncDisposable, PoolReleaseHost {
         resolve,
         reject,
         settled: false,
-        cleanup: () => {
-          if (timer !== undefined) {
-            clearTimeout(timer)
-            timer = undefined
-          }
-          if (signal) {
-            signal.removeEventListener('abort', onAbort)
-          }
-        },
+        cleanup: undefined,
       }
 
-      const onAbort = () => {
-        if (waiter.settled) return
-        waiter.settled = true
-        if (waiter.node) {
-          this.waitQueue.remove(waiter.node)
-        }
-        waiter.cleanup()
-        reject(new QueryAbortedError('QUERY_ABORTED', 'Pool connect aborted', 'not-sent'))
-      }
-
+      let onAbort: (() => void) | undefined
       if (signal) {
+        onAbort = () => {
+          if (waiter.settled) return
+          waiter.settled = true
+          if (waiter.node) {
+            this.waitQueue.remove(waiter.node)
+          }
+          waiter.cleanup?.()
+          reject(new QueryAbortedError('QUERY_ABORTED', 'Pool connect aborted', 'not-sent'))
+        }
         signal.addEventListener('abort', onAbort, { once: true })
       }
 
@@ -396,7 +392,7 @@ export class Pool implements AsyncDisposable, PoolReleaseHost {
           if (waiter.node) {
             this.waitQueue.remove(waiter.node)
           }
-          waiter.cleanup()
+          waiter.cleanup?.()
           reject(
             new PoolError(
               'ACQUIRE_TIMEOUT',
@@ -407,33 +403,65 @@ export class Pool implements AsyncDisposable, PoolReleaseHost {
         timer.unref?.()
       }
 
+      if (signal !== undefined || timer !== undefined) {
+        waiter.cleanup = () => {
+          if (timer !== undefined) {
+            clearTimeout(timer)
+            timer = undefined
+          }
+          if (signal && onAbort) {
+            signal.removeEventListener('abort', onAbort)
+          }
+        }
+      }
+
       waiter.node = this.waitQueue.enqueue(waiter)
     })
   }
 
   /** Convenience helper that acquires a client, executes one query, and releases it. */
-  async query<T = Record<string, unknown>>(
+  query<T = Record<string, unknown>>(
     textOrRequest: string | QueryRequest<T>,
     values?: ReadonlyArray<unknown>
   ): Promise<QueryResult<T>> {
-    try {
-      if (!this.multiplexQueries) {
-        const signal = typeof textOrRequest === 'string' ? undefined : textOrRequest.signal
-        return await this.queryExclusive(textOrRequest, values, signal)
+    if (!this.multiplexQueries) {
+      const entry = this.tryAcquireIdleEntrySync()
+      if (entry !== undefined) {
+        return entry.conn.query(textOrRequest, values).then(
+          (res) => {
+            this.releaseEntry(entry, false)
+            return res
+          },
+          (err) => {
+            this.releaseEntry(entry, false)
+            attachCallerStack(err)
+            throw err
+          }
+        )
       }
-      const snapshot = snapshotQueryRequest(textOrRequest, values)
-      return snapshot.shareable
-        ? await this.executeShared(snapshot)
-        : await this.queryExclusive(snapshot.request, snapshot.values, snapshot.signal)
-    } catch (err) {
-      attachCallerStack(err)
-      throw err
+      const signal = typeof textOrRequest === 'string' ? undefined : textOrRequest.signal
+      return this.queryExclusive(textOrRequest, values, signal)
     }
+    return this.executeShared(textOrRequest, values)
   }
 
-  private async executeShared<T>(snapshot: QuerySnapshot<T>): Promise<QueryResult<T>> {
+  private executeShared<T>(
+    textOrRequest: string | QueryRequest<T>,
+    values?: ReadonlyArray<unknown>
+  ): Promise<QueryResult<T>> {
     if (this.closed) {
-      throw new PoolError('POOL_CLOSED', 'Cannot acquire client from a closed Pool')
+      return Promise.reject(
+        new PoolError('POOL_CLOSED', 'Cannot acquire client from a closed Pool')
+      )
+    }
+
+    const shareable =
+      typeof textOrRequest === 'string'
+        ? AUTOCOMMIT_STATEMENT_RE.test(textOrRequest) && !hasMultipleStatements(textOrRequest)
+        : isShareableQuery(textOrRequest)
+    if (!shareable) {
+      const signal = typeof textOrRequest === 'string' ? undefined : textOrRequest.signal
+      return this.queryExclusive(textOrRequest, values, signal)
     }
 
     if (
@@ -444,56 +472,71 @@ export class Pool implements AsyncDisposable, PoolReleaseHost {
       const existing = this.pickSharedLane()
       if (existing !== undefined) {
         existing.inflight++
-        try {
-          return await existing.connection!.query(snapshot.request, snapshot.values)
-        } finally {
-          this.releaseLaneRef(existing)
-        }
+        return existing.entry!.conn.query(textOrRequest, values).then(
+          (res) => {
+            this.releaseLaneRef(existing)
+            return res
+          },
+          (err) => {
+            this.releaseLaneRef(existing)
+            attachCallerStack(err)
+            throw err
+          }
+        )
       }
     }
 
-    const idleClient = this.tryAcquireIdleSync()
-    if (idleClient !== undefined) {
-      const lane: SharedLane = {
-        client: idleClient,
-        connection: idleClient.connection,
-        inflight: 1,
-      }
+    const idleEntry = this.tryAcquireIdleEntrySync()
+    if (idleEntry !== undefined) {
+      const lane: SharedLane = { entry: idleEntry, inflight: 1 }
       this.sharedLanes.push(lane)
-      try {
-        return await idleClient.connection.query(snapshot.request, snapshot.values)
-      } finally {
-        this.releaseLaneRef(lane)
-      }
+      return idleEntry.conn.query(textOrRequest, values).then(
+        (res) => {
+          this.releaseLaneRef(lane)
+          return res
+        },
+        (err) => {
+          this.releaseLaneRef(lane)
+          attachCallerStack(err)
+          throw err
+        }
+      )
     }
 
     if (
       this.waitQueue.size === 0 &&
       (this.idle.length > 0 || this.entries.size + this.pendingCreates < this.max)
     ) {
-      const lane: SharedLane = { inflight: 1 }
-      this.sharedLanes.push(lane)
-      try {
-        const client = await this.connectInternal(snapshot.signal)
-        lane.client = client
-        lane.connection = client.connection
-        if (this.closed) {
-          throw new PoolError('POOL_CLOSED', 'Pool is closing')
-        }
-        return await client.connection.query(snapshot.request, snapshot.values)
-      } finally {
-        this.releaseLaneRef(lane)
-      }
+      return this.executeSharedCold(snapshotQueryRequest(textOrRequest, values))
     }
 
-    return this.queryExclusive(snapshot.request, snapshot.values, snapshot.signal)
+    const signal = typeof textOrRequest === 'string' ? undefined : textOrRequest.signal
+    return this.queryExclusive(textOrRequest, values, signal)
+  }
+
+  private async executeSharedCold<T>(snapshot: QuerySnapshot<T>): Promise<QueryResult<T>> {
+    const lane: SharedLane = { inflight: 1 }
+    this.sharedLanes.push(lane)
+    try {
+      const entry = await this.connectEntryInternal(snapshot.signal)
+      lane.entry = entry
+      if (this.closed) {
+        throw new PoolError('POOL_CLOSED', 'Pool is closing')
+      }
+      return await entry.conn.query(snapshot.request, snapshot.values)
+    } catch (err) {
+      attachCallerStack(err)
+      throw err
+    } finally {
+      this.releaseLaneRef(lane)
+    }
   }
 
   private pickSharedLane(): SharedLane | undefined {
     let best: SharedLane | undefined
     for (let i = 0; i < this.sharedLanes.length; i++) {
       const lane = this.sharedLanes[i]!
-      const conn = lane.connection
+      const conn = lane.entry?.conn
       if (
         conn === undefined ||
         (conn.state !== 'ready' && conn.state !== 'busy') ||
@@ -515,8 +558,8 @@ export class Pool implements AsyncDisposable, PoolReleaseHost {
       if (idx !== -1) {
         this.sharedLanes.splice(idx, 1)
       }
-      if (lane.client !== undefined && !lane.client.released) {
-        lane.client.release()
+      if (lane.entry !== undefined && lane.entry.status === 'active') {
+        this.releaseEntry(lane.entry, false)
       }
     }
   }
@@ -526,11 +569,16 @@ export class Pool implements AsyncDisposable, PoolReleaseHost {
     values: ReadonlyArray<unknown> | undefined,
     signal: AbortSignal | undefined
   ): Promise<QueryResult<T>> {
-    const client = await this.connectInternal(signal)
     try {
-      return await client.query(textOrRequest, values)
-    } finally {
-      client.release()
+      const entry = await this.connectEntryInternal(signal)
+      try {
+        return await entry.conn.query(textOrRequest, values)
+      } finally {
+        this.releaseEntry(entry, false)
+      }
+    } catch (err) {
+      attachCallerStack(err)
+      throw err
     }
   }
 
@@ -550,20 +598,20 @@ export class Pool implements AsyncDisposable, PoolReleaseHost {
     return undefined
   }
 
-  private activateIdleEntry(entry: PooledEntry): PoolClient {
+  private activateEntry(entry: PooledEntry): PooledEntry {
     entry.status = 'active'
     entry.lastUsedAt = Date.now()
     this.acquiredTotal++
     this.hooks.onAcquire?.(entry.conn)
-    return new PoolClient(this, entry)
+    return entry
   }
 
-  private tryAcquireIdleSync(): PoolClient | undefined {
-    if (this.closed || this.testOnBorrow || this.waitQueue.size > 0) {
+  private tryAcquireIdleEntrySync(): PooledEntry | undefined {
+    if (this.closed || this.testOnBorrow || this.waitQueue.size > 0 || this.idle.length === 0) {
       return undefined
     }
     const entry = this.popHealthyIdleEntry()
-    return entry !== undefined ? this.activateIdleEntry(entry) : undefined
+    return entry !== undefined ? this.activateEntry(entry) : undefined
   }
 
   /** Convenience helper that acquires a client, runs a coalesced pipeline, and releases it. */
@@ -643,7 +691,7 @@ export class Pool implements AsyncDisposable, PoolReleaseHost {
     for (const waiter of this.waitQueue.clear()) {
       if (!waiter.settled) {
         waiter.settled = true
-        waiter.cleanup()
+        waiter.cleanup?.()
         waiter.reject(closeErr)
       }
     }
@@ -775,24 +823,23 @@ export class Pool implements AsyncDisposable, PoolReleaseHost {
       const waiter = this.waitQueue.dequeue()
       if (!waiter || waiter.settled) continue
       waiter.settled = true
-      waiter.cleanup()
-      entry.status = 'active'
-      entry.lastUsedAt = Date.now()
-      this.acquiredTotal++
-      this.hooks.onAcquire?.(entry.conn)
-      waiter.resolve(new PoolClient(this, entry))
+      waiter.cleanup?.()
+      waiter.resolve(this.activateEntry(entry))
       return true
     }
     return false
   }
 
-  private async acquireWithNewConnection(signal?: AbortSignal): Promise<PoolClient> {
+  private async acquireWithNewConnection(signal?: AbortSignal): Promise<PooledEntry> {
     const controller = new AbortController()
     let timedOut = false
     let timer: ReturnType<typeof setTimeout> | undefined
 
-    const onExternalAbort = () => controller.abort()
-    signal?.addEventListener('abort', onExternalAbort, { once: true })
+    let onExternalAbort: (() => void) | undefined
+    if (signal) {
+      onExternalAbort = () => controller.abort()
+      signal.addEventListener('abort', onExternalAbort, { once: true })
+    }
 
     if (this.acquireTimeoutMs > 0) {
       timer = setTimeout(() => {
@@ -809,11 +856,7 @@ export class Pool implements AsyncDisposable, PoolReleaseHost {
         this.maybeResolveClosing()
         throw new PoolError('POOL_CLOSED', 'Pool was closed while connecting')
       }
-      entry.status = 'active'
-      entry.lastUsedAt = Date.now()
-      this.acquiredTotal++
-      this.hooks.onAcquire?.(entry.conn)
-      return new PoolClient(this, entry)
+      return this.activateEntry(entry)
     } catch (err) {
       if (timedOut) {
         throw new PoolError(
@@ -828,7 +871,9 @@ export class Pool implements AsyncDisposable, PoolReleaseHost {
       if (timer !== undefined) {
         clearTimeout(timer)
       }
-      signal?.removeEventListener('abort', onExternalAbort)
+      if (signal && onExternalAbort) {
+        signal.removeEventListener('abort', onExternalAbort)
+      }
     }
   }
 
@@ -952,7 +997,7 @@ export class Pool implements AsyncDisposable, PoolReleaseHost {
       const waiter = this.waitQueue.dequeue()
       if (!waiter || waiter.settled) continue
       waiter.settled = true
-      waiter.cleanup()
+      waiter.cleanup?.()
       this.acquireWithNewConnection(waiter.signal).then(waiter.resolve, waiter.reject)
     }
   }
