@@ -11,7 +11,7 @@ npm --prefix benchmarks install --no-package-lock
 
 ## Running
 
-Set standard PostgreSQL connection environment variables (`PGHOST`, `PGPORT`, `PGUSER`, `PGDATABASE`, and optionally `PGPASSWORD`), then run:
+Set standard PostgreSQL connection environment variables (`PGHOST`, `PGPORT`, `PGUSER`, `PGDATABASE`, and optionally `PGPASSWORD`) pointing at a disposable or dedicated database with permission to create and drop schemas. Each run creates a unique temporary schema (`neo_bench_<pid>_<timestamp>`) and drops it on exit without touching existing schemas or tables.
 
 ```bash
 node benchmarks/run.mjs
@@ -32,9 +32,9 @@ node benchmarks/run.mjs
 
 - `select1`: sequential `SELECT 1 AS n` queries
 - `point`: sequential single-row parameterized lookup across 10,000 rows (`id`, `name`, `score`, `active`, `created_at`)
-- `concurrent100`: `Promise.all` batch of 100 concurrent point lookups over `Pool`
+- `concurrent100`: batches of 100 concurrent point lookups over `Pool` (reported as batches/s)
 - `insert`: sequential parameterized `INSERT ... RETURNING id`
-- `pool`: batches of 32 concurrent `pool.query` point lookups over `Pool`
+- `pool`: batches of 32 concurrent `pool.query` point lookups over `Pool` (reported as batches/s)
 - `rows10k`: full scan of 10,000 5-column rows as objects
 - `rows10k_array`: full scan of 10,000 5-column rows with `rowMode: 'array'` (and `.values()` on `postgres`)
 - `rows10k_wide`: full scan of 10,000 20-column mixed-type rows
