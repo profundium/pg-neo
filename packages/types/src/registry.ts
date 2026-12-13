@@ -24,13 +24,18 @@ const MAX_CACHED_CELL_DECODERS = 512
 function snapshotCodec(codec: TypeCodec, fallback?: TypeCodec): TypeCodec {
   const proto = Object.getPrototypeOf(codec)
   const isPlain = proto === Object.prototype || proto === null
+  const resolve = <K extends 'decodeText' | 'decodeBinary' | 'encode'>(
+    key: K
+  ): TypeCodec[K] | undefined => {
+    if (!(key in codec)) return fallback?.[key]
+    const fn = codec[key]
+    return isPlain || fn === undefined ? fn : (fn.bind(codec) as TypeCodec[K])
+  }
   return Object.freeze({
     oid: codec.oid,
-    decodeText:
-      (isPlain ? codec.decodeText : codec.decodeText?.bind(codec)) ?? fallback?.decodeText,
-    decodeBinary:
-      (isPlain ? codec.decodeBinary : codec.decodeBinary?.bind(codec)) ?? fallback?.decodeBinary,
-    encode: (isPlain ? codec.encode : codec.encode?.bind(codec)) ?? fallback?.encode,
+    decodeText: resolve('decodeText'),
+    decodeBinary: resolve('decodeBinary'),
+    encode: resolve('encode'),
   })
 }
 

@@ -1,5 +1,6 @@
 import net from 'node:net'
 import { BackendTag, type FieldDescription, FrontendTag } from '@pg-neo/protocol'
+import { createTypeRegistry, OID } from '@pg-neo/types'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   AuthenticationError,
@@ -7,6 +8,7 @@ import {
   Connection,
   ConnectionError,
   DatabaseError,
+  ProtocolError,
   QueryAbortedError,
 } from '../src/index.js'
 import {
@@ -1553,5 +1555,199 @@ describe('Connection implicit pipelining and protocol safety regressions', () =>
       (err: unknown) => err instanceof DatabaseError && err.code === '0A000'
     )
     expect(execCount).toBe(1)
+  })
+
+  it('treats client_encoding mutations as pipeline barriers so queued queries are never sent after ParameterStatus failure', async () => {
+    let executed = 0
+    const { port } = await startRawMockServer((sock, frames) => {
+      if (frames.some((f) => f.tag === FrontendTag.Sync || f.tag === FrontendTag.Query)) {
+        executed++
+        sock.write(
+          Buffer.concat([
+            makeEmptyPacket(BackendTag.ParseComplete),
+            makePacket(BackendTag.ParameterDescription, Buffer.alloc(2)),
+            makeEmptyPacket(BackendTag.NoData),
+            makeEmptyPacket(BackendTag.BindComplete),
+            makePacket(BackendTag.CommandComplete, Buffer.from('SELECT 1\0')),
+            makePacket(BackendTag.ParameterStatus, Buffer.from('client_encoding\0LATIN1\0')),
+            makePacket(BackendTag.ReadyForQuery, Buffer.from('I')),
+          ])
+        )
+      }
+    })
+
+    const conn = await Connection.connect({
+      host: '127.0.0.1',
+      port,
+      user: 'alice',
+      database: 'mydb',
+      sslmode: 'disable',
+    })
+    cleanups.push(() => conn.close().catch(() => {}))
+
+    const p1 = conn.query("SELECT set_config('client_encoding', 'LATIN1', false)")
+    const p2 = conn.query('SELECT $1::text AS v', ['é'])
+    await expect(p1).rejects.toSatisfy(
+      (err: unknown) => err instanceof ProtocolError && err.code === 'UNSUPPORTED_ENCODING'
+    )
+    await expect(p2).rejects.toSatisfy(
+      (err: unknown) => err instanceof ProtocolError && err.code === 'UNSUPPORTED_ENCODING'
+    )
+    expect(executed).toBe(1)
+    expect(conn.state).toBe('broken')
+  })
+
+  it('retries uncached binary query returning 26000 at most once (two total executions)', async () => {
+    let execCount = 0
+    let serverSocket: net.Socket | undefined
+    const { port } = await startRawMockServer((sock, frames) => {
+      serverSocket = sock
+      const tags = frames.map((f) => f.tag)
+      if (tags.includes(FrontendTag.Execute)) {
+        execCount++
+        sock.write(
+          Buffer.concat([
+            ...(tags.includes(FrontendTag.Parse)
+              ? [
+                  makeEmptyPacket(BackendTag.ParseComplete),
+                  makePacket(BackendTag.ParameterDescription, Buffer.alloc(2)),
+                  makePacket(BackendTag.RowDescription, Buffer.from([0, 0])),
+                ]
+              : []),
+            makeEmptyPacket(BackendTag.BindComplete),
+            encodeErrorResponse({
+              code: '26000',
+              message: 'prepared statement "missing" does not exist',
+            }),
+            makePacket(BackendTag.ReadyForQuery, Buffer.from('I')),
+          ])
+        )
+      } else if (tags.includes(FrontendTag.Sync)) {
+        // Preflight Describe('S') only
+        sock.write(
+          Buffer.concat([
+            makeEmptyPacket(BackendTag.ParseComplete),
+            makePacket(BackendTag.ParameterDescription, Buffer.alloc(2)),
+            makePacket(BackendTag.RowDescription, Buffer.from([0, 0])),
+            makePacket(BackendTag.ReadyForQuery, Buffer.from('I')),
+          ])
+        )
+      }
+    })
+
+    const conn = await Connection.connect({
+      host: '127.0.0.1',
+      port,
+      user: 'alice',
+      database: 'mydb',
+      sslmode: 'disable',
+    })
+    cleanups.push(() => conn.close().catch(() => {}))
+
+    await expect(conn.query({ text: 'SELECT bad()', binary: true })).rejects.toSatisfy(
+      (err: unknown) => err instanceof DatabaseError && err.code === '26000'
+    )
+    expect(serverSocket).toBeDefined()
+    expect(execCount).toBe(2)
+  })
+
+  it('does not pipeline CR-terminated SQL line comments before COPY', async () => {
+    let secondStartedBeforeFirstReady = false
+    let firstReadySent = false
+    const { port } = await startRawMockServer((sock, frames) => {
+      const queries = frames.filter((f) => f.tag === FrontendTag.Parse)
+      if (!firstReadySent && queries.length > 1) {
+        secondStartedBeforeFirstReady = true
+      }
+      for (const f of frames) {
+        if (f.tag === FrontendTag.Sync) {
+          sock.write(
+            Buffer.concat([
+              makeEmptyPacket(BackendTag.ParseComplete),
+              makePacket(BackendTag.ParameterDescription, Buffer.alloc(2)),
+              makeEmptyPacket(BackendTag.NoData),
+              makeEmptyPacket(BackendTag.BindComplete),
+              makePacket(BackendTag.CommandComplete, Buffer.from('SELECT 1\0')),
+              makePacket(BackendTag.ReadyForQuery, Buffer.from('I')),
+            ])
+          )
+          firstReadySent = true
+        }
+      }
+    })
+
+    const conn = await Connection.connect({
+      host: '127.0.0.1',
+      port,
+      user: 'alice',
+      database: 'mydb',
+      sslmode: 'disable',
+    })
+    cleanups.push(() => conn.close().catch(() => {}))
+
+    await Promise.all([conn.query('-- trace\rCOPY t FROM STDIN'), conn.query('SELECT 42')])
+    expect(secondStartedBeforeFirstReady).toBe(false)
+  })
+
+  it('raises MALFORMED_DATA_ROW and marks connection broken when trailing column bytes are invalid after a cell decoder error', async () => {
+    const { port } = await startRawMockServer((sock, frames) => {
+      if (frames.some((f) => f.tag === FrontendTag.Sync)) {
+        // Two-column DataRow where col 1 triggers throwing decoder and col 2 has invalid length 999
+        const rowBody = Buffer.from([0, 2, 0, 0, 0, 2, 0x6f, 0x6b, 0, 0, 3, 0xe7, 0x00])
+        const rowDescBody = Buffer.concat([
+          Buffer.from([0, 2]),
+          Buffer.from('a\0'),
+          Buffer.alloc(4),
+          Buffer.alloc(2),
+          Buffer.from([0, 0, 0, 23]),
+          Buffer.from([0xff, 0xfc]),
+          Buffer.alloc(4),
+          Buffer.alloc(2),
+          Buffer.from('b\0'),
+          Buffer.alloc(4),
+          Buffer.alloc(2),
+          Buffer.from([0, 0, 0, 25]),
+          Buffer.from([0xff, 0xff]),
+          Buffer.alloc(4),
+          Buffer.alloc(2),
+        ])
+        sock.write(
+          Buffer.concat([
+            makeEmptyPacket(BackendTag.ParseComplete),
+            makePacket(BackendTag.ParameterDescription, Buffer.alloc(2)),
+            makePacket(BackendTag.RowDescription, rowDescBody),
+            makeEmptyPacket(BackendTag.BindComplete),
+            makePacket(BackendTag.DataRow, rowBody),
+            makePacket(BackendTag.CommandComplete, Buffer.from('SELECT 1\0')),
+            makePacket(BackendTag.ReadyForQuery, Buffer.from('I')),
+          ])
+        )
+      }
+    })
+
+    const conn = await Connection.connect({
+      host: '127.0.0.1',
+      port,
+      user: 'alice',
+      database: 'mydb',
+      sslmode: 'disable',
+    })
+    cleanups.push(() => conn.close().catch(() => {}))
+
+    const throwingRegistry = createTypeRegistry().withCodecs([
+      {
+        oid: OID.INT4,
+        decodeText: () => {
+          throw new Error('custom decoder boom')
+        },
+      },
+    ])
+
+    await expect(
+      conn.query({ text: 'SELECT 1', typeRegistry: throwingRegistry })
+    ).rejects.toSatisfy(
+      (err: unknown) => err instanceof ProtocolError && err.code === 'MALFORMED_DATA_ROW'
+    )
+    expect(conn.state).toBe('broken')
   })
 })

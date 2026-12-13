@@ -28,6 +28,7 @@ import {
   findUnsupportedClientEncodingInSql,
   hasMultipleStatements,
   isSupportedClientEncoding,
+  mayModifyClientEncoding,
 } from './sql-encoding-guard.js'
 import { type StartupAuthHost, StartupAuthSession } from './startup-auth.js'
 import { QueryStream, type QueryStreamOptions } from './stream.js'
@@ -49,8 +50,12 @@ function isPipelinableSql(sql: string): boolean {
       continue
     }
     if (ch === 45 /* '-' */ && sql.charCodeAt(pos + 1) === 45) {
-      const nl = sql.indexOf('\n', pos + 2)
-      pos = nl === -1 ? len : nl + 1
+      pos += 2
+      while (pos < len) {
+        const c = sql.charCodeAt(pos)
+        pos++
+        if (c === 10 /* '\n' */ || c === 13 /* '\r' */) break
+      }
       continue
     }
     if (ch === 47 /* '/' */ && sql.charCodeAt(pos + 1) === 42 /* '*' */) {
@@ -91,7 +96,7 @@ function isPipelinableSql(sql: string): boolean {
       next === 36
     if (!isIdent) return false
   }
-  return true
+  return !mayModifyClientEncoding(sql)
 }
 
 export type ConnectionState =
@@ -1231,11 +1236,6 @@ export class Connection implements AsyncDisposable {
     const stepRef: { step?: InternalStep } = {}
     try {
       await this.ensurePrepared(stepRequest, stepRef)
-      if (stepRequest.signal?.aborted) {
-        throw new QueryAbortedError('QUERY_ABORTED', 'Query aborted before sending', 'not-sent')
-      }
-      this.assertUsableForQuery()
-      return await this.dispatchSingleQuery<T>(stepRequest, attempt)
     } catch (err) {
       const retryPromise = this.maybeRetrySingleStep<T>(stepRequest, stepRef.step, attempt, err)
       if (retryPromise !== undefined) {
@@ -1244,6 +1244,16 @@ export class Connection implements AsyncDisposable {
       attachCallerStack(err)
       throw err
     }
+    try {
+      if (stepRequest.signal?.aborted) {
+        throw new QueryAbortedError('QUERY_ABORTED', 'Query aborted before sending', 'not-sent')
+      }
+      this.assertUsableForQuery()
+    } catch (err) {
+      attachCallerStack(err)
+      throw err
+    }
+    return await this.dispatchSingleQuery<T>(stepRequest, attempt)
   }
 
   private maybeRetrySingleStep<T>(
@@ -2568,6 +2578,7 @@ export class Connection implements AsyncDisposable {
       if (err instanceof ProtocolError) {
         throw err
       }
+      validateDataRowPayload(buf, payloadOffset, payloadByteLength, fieldCount)
       this.failStepInBatch(batch, step, err instanceof Error ? err : new Error(String(err)))
     }
   }

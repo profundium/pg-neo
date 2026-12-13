@@ -702,4 +702,63 @@ describe('Pool', () => {
       }
     })
   })
+
+  it('does not consume an idle slot when Pool.query receives an already-aborted signal', async () => {
+    const server = new FakePgServer()
+    servers.push(server)
+    const port = await server.start()
+
+    const pool = new Pool({
+      host: '127.0.0.1',
+      port,
+      sslmode: 'disable',
+      max: 1,
+      maxWaitingClients: 0,
+    })
+    pools.push(pool)
+
+    // Warm up the single slot so idleCount === 1
+    const c = await pool.connect()
+    c.release()
+
+    const ac = new AbortController()
+    ac.abort()
+
+    const aborted = pool.query({ text: 'SELECT 1', signal: ac.signal })
+    const valid = pool.query('SELECT 2')
+
+    await expect(aborted).rejects.toBeInstanceOf(QueryAbortedError)
+    await expect(valid).resolves.toMatchObject({ command: 'SELECT' })
+  })
+
+  it('rejects asynchronously and preserves slot when onAcquire hook throws synchronously during idle Pool.query', async () => {
+    const server = new FakePgServer()
+    servers.push(server)
+    const port = await server.start()
+
+    let shouldThrow = false
+    const pool = new Pool({
+      host: '127.0.0.1',
+      port,
+      sslmode: 'disable',
+      max: 1,
+      hooks: {
+        onAcquire: () => {
+          if (shouldThrow) throw new Error('hook boom')
+        },
+      },
+    })
+    pools.push(pool)
+
+    const c = await pool.connect()
+    c.release()
+
+    shouldThrow = true
+    const p = pool.query('SELECT 1')
+    expect(p).toBeInstanceOf(Promise)
+    await expect(p).rejects.toThrow('hook boom')
+
+    shouldThrow = false
+    await expect(pool.query('SELECT 2')).resolves.toMatchObject({ command: 'SELECT' })
+  })
 })

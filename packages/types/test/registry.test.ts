@@ -374,4 +374,24 @@ describe('TypeRegistry presets and codecs', () => {
       '2025-03-15T12:34:56.789Z'
     )
   })
+
+  it('honors explicit undefined in withCodecs to remove inherited decoders and encoders', () => {
+    const clearedText = createTypeRegistry().withCodecs([{ oid: OID.INT4, decodeText: undefined }])
+    expect(clearedText.decodeText(OID.INT4, '42')).toBe('42')
+    expect(clearedText.cellDecoder(OID.INT4, 0)(Buffer.from('42'), 0, 2)).toBe('42')
+    expect(clearedText.decodeBinary(OID.INT4, Buffer.from([0, 0, 0, 42]))).toBe(42)
+
+    const withEncoder = createTypeRegistry().withCodecs([
+      {
+        oid: OID.INT4,
+        encode: (value) => ({ oid: OID.INT4, format: 0, value: Buffer.from(`x:${String(value)}`) }),
+      },
+    ])
+    const clearedEncoder = withEncoder.withCodecs([{ oid: OID.INT4, encode: undefined }])
+    expect(clearedEncoder.encodeBindParam(42, 0, OID.INT4)).toEqual({
+      oid: OID.INT4,
+      format: 0,
+      value: '42',
+    })
+  })
 })

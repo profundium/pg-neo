@@ -9,7 +9,7 @@ import {
 } from './connection.js'
 import { PoolError, QueryAbortedError } from './errors.js'
 import { PoolClient, type PooledEntry, type PoolReleaseHost } from './pool-client.js'
-import { hasMultipleStatements } from './sql-encoding-guard.js'
+import { hasMultipleStatements, mayModifyClientEncoding } from './sql-encoding-guard.js'
 import { runTransactionWithRetry, type Transaction, type TransactionOptions } from './tx.js'
 import { WaitQueue, type WaitQueueNode } from './wait-queue.js'
 import { attachCallerStack } from './wire-helpers.js'
@@ -134,7 +134,11 @@ function isShareableQuery<T>(req: QueryRequest<T>): boolean {
   if (typeof req.text !== 'string') return false
   if (req.name !== undefined || req.prepare === false || req.signal !== undefined) return false
   if (req.timeoutMs !== undefined && req.timeoutMs > 0) return false
-  return AUTOCOMMIT_STATEMENT_RE.test(req.text) && !hasMultipleStatements(req.text)
+  return (
+    AUTOCOMMIT_STATEMENT_RE.test(req.text) &&
+    !hasMultipleStatements(req.text) &&
+    !mayModifyClientEncoding(req.text)
+  )
 }
 
 function snapshotQueryRequest<T>(
@@ -424,8 +428,24 @@ export class Pool implements AsyncDisposable, PoolReleaseHost {
     textOrRequest: string | QueryRequest<T>,
     values?: ReadonlyArray<unknown>
   ): Promise<QueryResult<T>> {
+    const signal = typeof textOrRequest === 'string' ? undefined : textOrRequest.signal
+    if (signal?.aborted) {
+      const err = new QueryAbortedError(
+        'QUERY_ABORTED',
+        'Pool connect aborted before start',
+        'not-sent'
+      )
+      attachCallerStack(err)
+      return Promise.reject(err)
+    }
     if (!this.multiplexQueries) {
-      const entry = this.tryAcquireIdleEntrySync()
+      let entry: PooledEntry | undefined
+      try {
+        entry = this.tryAcquireIdleEntrySync()
+      } catch (err) {
+        attachCallerStack(err)
+        return Promise.reject(err)
+      }
       if (entry !== undefined) {
         return entry.conn.query(textOrRequest, values).then(
           (res) => {
@@ -439,7 +459,6 @@ export class Pool implements AsyncDisposable, PoolReleaseHost {
           }
         )
       }
-      const signal = typeof textOrRequest === 'string' ? undefined : textOrRequest.signal
       return this.queryExclusive(textOrRequest, values, signal)
     }
     return this.executeShared(textOrRequest, values)
@@ -457,7 +476,9 @@ export class Pool implements AsyncDisposable, PoolReleaseHost {
 
     const shareable =
       typeof textOrRequest === 'string'
-        ? AUTOCOMMIT_STATEMENT_RE.test(textOrRequest) && !hasMultipleStatements(textOrRequest)
+        ? AUTOCOMMIT_STATEMENT_RE.test(textOrRequest) &&
+          !hasMultipleStatements(textOrRequest) &&
+          !mayModifyClientEncoding(textOrRequest)
         : isShareableQuery(textOrRequest)
     if (!shareable) {
       const signal = typeof textOrRequest === 'string' ? undefined : textOrRequest.signal
@@ -486,7 +507,13 @@ export class Pool implements AsyncDisposable, PoolReleaseHost {
       }
     }
 
-    const idleEntry = this.tryAcquireIdleEntrySync()
+    let idleEntry: PooledEntry | undefined
+    try {
+      idleEntry = this.tryAcquireIdleEntrySync()
+    } catch (err) {
+      attachCallerStack(err)
+      return Promise.reject(err)
+    }
     if (idleEntry !== undefined) {
       const lane: SharedLane = { entry: idleEntry, inflight: 1 }
       this.sharedLanes.push(lane)
@@ -602,7 +629,12 @@ export class Pool implements AsyncDisposable, PoolReleaseHost {
     entry.status = 'active'
     entry.lastUsedAt = Date.now()
     this.acquiredTotal++
-    this.hooks.onAcquire?.(entry.conn)
+    try {
+      this.hooks.onAcquire?.(entry.conn)
+    } catch (err) {
+      this.releaseEntry(entry, false)
+      throw err
+    }
     return entry
   }
 

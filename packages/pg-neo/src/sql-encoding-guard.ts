@@ -8,6 +8,13 @@ const UNSUPPORTED_ENCODING_PATTERNS = {
   setConfig: /\bset_config\s*\(\s*(__S\d+__)\s*,\s*([^,)]+)/gi,
 } as const
 
+const MAY_CHANGE_ENCODING_RE = /client_encoding|set_config|\bnames\b/i
+
+/** Fast pre-check for SQL statements that may mutate `client_encoding`. */
+export function mayModifyClientEncoding(sql: string): boolean {
+  return MAY_CHANGE_ENCODING_RE.test(sql)
+}
+
 /** Returns true when a PostgreSQL `client_encoding` value selects UTF-8. */
 export function isSupportedClientEncoding(encoding: string): boolean {
   const norm = encoding.trim().toUpperCase()
@@ -34,7 +41,7 @@ function stripSqlCommentsAndLiterals(sql: string): { stripped: string; literals:
 
     if (ch === '-' && sql[i + 1] === '-') {
       i += 2
-      while (i < len && sql[i] !== '\n') i++
+      while (i < len && sql[i] !== '\n' && sql[i] !== '\r') i++
       stripped += ' '
       continue
     }
@@ -163,6 +170,9 @@ export function findUnsupportedClientEncodingInSql(
   sql: string,
   values?: readonly unknown[]
 ): string | undefined {
+  if (!MAY_CHANGE_ENCODING_RE.test(sql)) {
+    return undefined
+  }
   const { stripped, literals } = stripSqlCommentsAndLiterals(sql)
 
   for (const m of stripped.matchAll(UNSUPPORTED_ENCODING_PATTERNS.setClientEncoding)) {
