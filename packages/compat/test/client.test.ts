@@ -18,7 +18,7 @@ import {
   types,
   utils,
 } from '../src/index.js'
-import { resetGlobalTypeParsers } from '../src/types.js'
+import { buildCompatTypeRegistry, resetGlobalTypeParsers } from '../src/types.js'
 import { FakePgServer } from './helpers/fake-pg-server.js'
 
 function makeField(
@@ -706,5 +706,30 @@ describe('@pg-neo/compat Client, Query, types, defaults, utils', () => {
       expect(typeof CjsStream).toBe('function')
       expect(typeof cjsTypes.setTypeParser).toBe('function')
     }
+  })
+
+  it('memoizes TypeRegistry per TypeOverrides object and observes live parser mutations', () => {
+    const overrides = new TypeOverrides()
+    overrides.setTypeParser(23, 'text', (v) => Number(v) + 1)
+
+    const reg1 = buildCompatTypeRegistry(overrides)
+    const reg2 = buildCompatTypeRegistry(overrides)
+    expect(reg1).toBe(reg2)
+    expect(reg1.decodeText(23, '41')).toBe(42)
+
+    overrides.setTypeParser(23, 'text', (v) => Number(v) + 10)
+    expect(reg1.decodeText(23, '41')).toBe(51)
+
+    types.setTypeParser(25, 'text', (v) => `g:${v}`)
+    try {
+      const globalReg = buildCompatTypeRegistry()
+      expect(buildCompatTypeRegistry()).toBe(globalReg)
+      expect(globalReg.decodeText(25, 'ok')).toBe('g:ok')
+      types.setTypeParser(25, 'text', (v) => `g2:${v}`)
+      expect(globalReg.decodeText(25, 'ok')).toBe('g2:ok')
+    } finally {
+      resetGlobalTypeParsers()
+    }
+    expect(buildCompatTypeRegistry().decodeText(25, 'ok')).toBe('ok')
   })
 })

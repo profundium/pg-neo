@@ -241,4 +241,52 @@ describe('FrameReader', () => {
       },
     ])
   })
+
+  it('delivers raw DataRow spans without BorrowedDataRow across split chunks and freezes status frames', () => {
+    const messages: BackendMessage[] = []
+    const rows: Array<{
+      payloadOffset: number
+      payloadByteLength: number
+      fieldCount: number
+      firstByte: number | null
+    }> = []
+    const reader = new FrameReader({
+      onMessage: (m) => messages.push(m),
+      onDataRowRaw: (buf, payloadOffset, payloadByteLength, fieldCount) => {
+        const colLen = buf.readInt32BE(payloadOffset + 2)
+        rows.push({
+          payloadOffset,
+          payloadByteLength,
+          fieldCount,
+          firstByte: colLen > 0 ? buf[payloadOffset + 6]! : null,
+        })
+      },
+    })
+
+    const wire = Buffer.concat([
+      buildDataRowFrame([Buffer.from([0x2a]), null]),
+      frame(BackendTag.ReadyForQuery, (p) => p.push(Buffer.from('T'))),
+      frame(BackendTag.ReadyForQuery, (p) => p.push(Buffer.from('E'))),
+      frame(BackendTag.ReadyForQuery, (p) => p.push(Buffer.from('I'))),
+    ])
+
+    // Split mid-DataRow so both zero-copy and spanning paths are exercised
+    reader.push(wire.subarray(0, 8))
+    reader.push(wire.subarray(8))
+
+    expect(rows).toEqual([
+      {
+        payloadOffset: 5,
+        payloadByteLength: 11,
+        fieldCount: 2,
+        firstByte: 0x2a,
+      },
+    ])
+    expect(messages).toEqual([
+      { kind: 'ReadyForQuery', status: 'T' },
+      { kind: 'ReadyForQuery', status: 'E' },
+      { kind: 'ReadyForQuery', status: 'I' },
+    ])
+    expect(Object.isFrozen(messages[0])).toBe(true)
+  })
 })

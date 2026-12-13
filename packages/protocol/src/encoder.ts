@@ -24,6 +24,16 @@ export interface MessageEncoderOptions {
 }
 
 /**
+ * Strings up to this many UTF-16 units reserve their worst-case UTF-8 size (3 bytes per unit) and
+ * are encoded and measured by one `buf.write`, instead of a separate `Buffer.byteLength` scan.
+ */
+const SHORT_STRING_CHARS = 1024
+
+function estimateCStringBytes(str: string): number {
+  return (str.length <= SHORT_STRING_CHARS ? str.length * 3 : Buffer.byteLength(str, 'utf8')) + 1
+}
+
+/**
  * Per-connection PostgreSQL frontend wire encoder backed by a monotonic slab buffer.
  * Previously flushed slices remain valid and are never overwritten by subsequent writes.
  */
@@ -102,7 +112,13 @@ export class MessageEncoder {
   }
 
   private writeCString(str: string): void {
-    const byteLen = str.length === 0 ? 0 : Buffer.byteLength(str, 'utf8')
+    if (str.length <= SHORT_STRING_CHARS) {
+      this.ensureCapacity(str.length * 3 + 1)
+      this.cursor += this.buf.write(str, this.cursor)
+      this.buf[this.cursor++] = 0
+      return
+    }
+    const byteLen = Buffer.byteLength(str, 'utf8')
     this.ensureCapacity(byteLen + 1)
     if (byteLen > 0) {
       this.buf.write(str, this.cursor, byteLen, 'utf8')
@@ -121,6 +137,13 @@ export class MessageEncoder {
   }
 
   private writeLengthPrefixedUtf8(value: string): void {
+    if (value.length <= SHORT_STRING_CHARS) {
+      this.ensureCapacity(4 + value.length * 3)
+      const written = this.buf.write(value, this.cursor + 4)
+      this.buf.writeInt32BE(written, this.cursor)
+      this.cursor += 4 + written
+      return
+    }
     const byteLen = Buffer.byteLength(value, 'utf8')
     this.writeInt32(byteLen)
     if (byteLen > 0) {
@@ -131,7 +154,7 @@ export class MessageEncoder {
   }
 
   private writeTaggedTarget(tag: number, targetType: 'S' | 'P', name: string): this {
-    const lenOffset = this.beginMessage(tag, 1 + Buffer.byteLength(name) + 1)
+    const lenOffset = this.beginMessage(tag, 1 + estimateCStringBytes(name))
     this.ensureCapacity(1)
     this.buf[this.cursor++] = targetType.charCodeAt(0)
     this.writeCString(name)
@@ -241,8 +264,7 @@ export class MessageEncoder {
   }
 
   query(sql: string): this {
-    const byteLen = Buffer.byteLength(sql, 'utf8')
-    const lenOffset = this.beginMessage(FrontendTag.Query, byteLen + 1)
+    const lenOffset = this.beginMessage(FrontendTag.Query, estimateCStringBytes(sql))
     this.writeCString(sql)
     return this.finishMessage(lenOffset)
   }
@@ -251,7 +273,7 @@ export class MessageEncoder {
     const name = options.name ?? ''
     const types = options.types ?? []
     const est =
-      Buffer.byteLength(name) + 1 + Buffer.byteLength(options.query) + 1 + 2 + types.length * 4
+      estimateCStringBytes(name) + estimateCStringBytes(options.query) + 2 + types.length * 4
     const lenOffset = this.beginMessage(FrontendTag.Parse, est)
     this.writeCString(name)
     this.writeCString(options.query)
@@ -269,7 +291,24 @@ export class MessageEncoder {
     const values = options.values ?? []
     const resultFormats = options.resultFormats ?? []
 
-    const lenOffset = this.beginMessage(FrontendTag.Bind, 64)
+    let est =
+      estimateCStringBytes(portal) +
+      estimateCStringBytes(statement) +
+      6 +
+      paramFormats.length * 2 +
+      resultFormats.length * 2
+    for (let i = 0; i < values.length; i++) {
+      const value = values[i]
+      if (value === null || value === undefined) {
+        est += 4
+      } else if (typeof value === 'string') {
+        est += 4 + (value.length <= SHORT_STRING_CHARS ? value.length * 3 : 64)
+      } else {
+        est += 4 + value.byteLength
+      }
+    }
+
+    const lenOffset = this.beginMessage(FrontendTag.Bind, est)
     this.writeCString(portal)
     this.writeCString(statement)
 
@@ -304,7 +343,17 @@ export class MessageEncoder {
   }
 
   execute(portal = '', maxRows = 0): this {
-    const lenOffset = this.beginMessage(FrontendTag.Execute, Buffer.byteLength(portal) + 1 + 4)
+    if (portal === '') {
+      // Unnamed portal (every query): fixed 10-byte message without generic helpers
+      this.ensureCapacity(10)
+      this.buf[this.cursor] = FrontendTag.Execute
+      this.buf.writeInt32BE(9, this.cursor + 1)
+      this.buf[this.cursor + 5] = 0
+      this.buf.writeInt32BE(maxRows, this.cursor + 6)
+      this.cursor += 10
+      return this
+    }
+    const lenOffset = this.beginMessage(FrontendTag.Execute, estimateCStringBytes(portal) + 4)
     this.writeCString(portal)
     this.writeInt32(maxRows)
     return this.finishMessage(lenOffset)
@@ -320,8 +369,11 @@ export class MessageEncoder {
   }
 
   sync(): this {
-    const lenOffset = this.beginMessage(FrontendTag.Sync, 0)
-    return this.finishMessage(lenOffset)
+    this.ensureCapacity(5)
+    this.buf[this.cursor] = FrontendTag.Sync
+    this.buf.writeInt32BE(4, this.cursor + 1)
+    this.cursor += 5
+    return this
   }
 
   terminate(): this {

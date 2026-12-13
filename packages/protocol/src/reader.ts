@@ -5,7 +5,6 @@ import {
   BorrowedDataRow,
   type FieldDescription,
   type NoticeMessageFields,
-  type TransactionStatus,
 } from './messages.js'
 
 const DEFAULT_MAX_MESSAGE_SIZE = 64 * 1024 * 1024 // 64 MiB
@@ -36,6 +35,17 @@ const ERROR_FIELD_BY_TAG: Readonly<Record<number, keyof DatabaseErrorFields>> = 
   [asciiCode('R')]: 'routine',
 }
 
+const MSG_PARSE_COMPLETE: BackendMessage = Object.freeze({ kind: 'ParseComplete' })
+const MSG_BIND_COMPLETE: BackendMessage = Object.freeze({ kind: 'BindComplete' })
+const MSG_CLOSE_COMPLETE: BackendMessage = Object.freeze({ kind: 'CloseComplete' })
+const MSG_NO_DATA: BackendMessage = Object.freeze({ kind: 'NoData' })
+const MSG_PORTAL_SUSPENDED: BackendMessage = Object.freeze({ kind: 'PortalSuspended' })
+const MSG_EMPTY_QUERY_RESPONSE: BackendMessage = Object.freeze({ kind: 'EmptyQueryResponse' })
+const MSG_COPY_DONE: BackendMessage = Object.freeze({ kind: 'CopyDone' })
+const MSG_READY_IDLE: BackendMessage = Object.freeze({ kind: 'ReadyForQuery', status: 'I' })
+const MSG_READY_TX: BackendMessage = Object.freeze({ kind: 'ReadyForQuery', status: 'T' })
+const MSG_READY_ERROR: BackendMessage = Object.freeze({ kind: 'ReadyForQuery', status: 'E' })
+
 export interface FrameReaderOptions {
   maxMessageSize?: number
   onMessage: (message: BackendMessage) => void
@@ -44,6 +54,16 @@ export interface FrameReaderOptions {
    * When omitted, DataRow messages are copied into owned Uint8Arrays and emitted via onMessage.
    */
   onDataRow?: (row: BorrowedDataRow) => void
+  /**
+   * Optional synchronous raw DataRow hook bypassing BorrowedDataRow allocation.
+   * The buffer slice is valid only for the duration of this synchronous callback.
+   */
+  onDataRowRaw?: (
+    buf: Buffer,
+    payloadOffset: number,
+    payloadByteLength: number,
+    fieldCount: number
+  ) => void
 }
 
 function toNodeBuffer(chunk: Uint8Array): Buffer {
@@ -61,6 +81,9 @@ export class FrameReader {
   private readonly maxMessageSize: number
   private readonly onMessage: (message: BackendMessage) => void
   private readonly onDataRow: ((row: BorrowedDataRow) => void) | undefined
+  private readonly onDataRowRaw:
+    | ((buf: Buffer, payloadOffset: number, payloadByteLength: number, fieldCount: number) => void)
+    | undefined
 
   private chunks: Buffer[] = []
   private headIndex = 0
@@ -72,6 +95,7 @@ export class FrameReader {
     this.maxMessageSize = options.maxMessageSize ?? DEFAULT_MAX_MESSAGE_SIZE
     this.onMessage = options.onMessage
     this.onDataRow = options.onDataRow
+    this.onDataRowRaw = options.onDataRowRaw
   }
 
   reset(): void {
@@ -223,22 +247,22 @@ export class FrameReader {
         this.parseReadyForQueryFrame(tag, buf, bodyStart, bodyLen)
         return
       case BackendTag.ParseComplete:
-        this.onMessage({ kind: 'ParseComplete' })
+        this.onMessage(MSG_PARSE_COMPLETE)
         return
       case BackendTag.BindComplete:
-        this.onMessage({ kind: 'BindComplete' })
+        this.onMessage(MSG_BIND_COMPLETE)
         return
       case BackendTag.CloseComplete:
-        this.onMessage({ kind: 'CloseComplete' })
+        this.onMessage(MSG_CLOSE_COMPLETE)
         return
       case BackendTag.NoData:
-        this.onMessage({ kind: 'NoData' })
+        this.onMessage(MSG_NO_DATA)
         return
       case BackendTag.PortalSuspended:
-        this.onMessage({ kind: 'PortalSuspended' })
+        this.onMessage(MSG_PORTAL_SUSPENDED)
         return
       case BackendTag.EmptyQueryResponse:
-        this.onMessage({ kind: 'EmptyQueryResponse' })
+        this.onMessage(MSG_EMPTY_QUERY_RESPONSE)
         return
       case BackendTag.ParameterStatus:
         this.parseParameterStatusFrame(tag, buf, bodyStart, bodyLen)
@@ -276,7 +300,7 @@ export class FrameReader {
         })
         return
       case BackendTag.CopyDone:
-        this.onMessage({ kind: 'CopyDone' })
+        this.onMessage(MSG_COPY_DONE)
         return
       default:
         throw new ProtocolError(
@@ -369,6 +393,10 @@ export class FrameReader {
       throw new ProtocolError('MALFORMED_DATA_ROW', 'Trailing bytes in DataRow frame', tag)
     }
 
+    if (this.onDataRowRaw !== undefined) {
+      this.onDataRowRaw(buf, bodyStart, bodyLen, fieldCount)
+      return
+    }
     const borrowed = new BorrowedDataRow(buf, bodyStart, bodyLen, fieldCount)
     if (this.onDataRow !== undefined) {
       this.onDataRow(borrowed)
@@ -424,15 +452,24 @@ export class FrameReader {
     if (bodyLen !== 1) {
       throw new ProtocolError('TRUNCATED_MESSAGE', 'Invalid ReadyForQuery length', tag)
     }
-    const status = String.fromCharCode(buf[bodyStart]!) as TransactionStatus
-    if (status !== 'I' && status !== 'T' && status !== 'E') {
-      throw new ProtocolError(
-        'UNKNOWN_MESSAGE_TYPE',
-        `Invalid ReadyForQuery status: ${status}`,
-        tag
-      )
+    const code = buf[bodyStart]!
+    if (code === 0x49 /* 'I' */) {
+      this.onMessage(MSG_READY_IDLE)
+      return
     }
-    this.onMessage({ kind: 'ReadyForQuery', status })
+    if (code === 0x54 /* 'T' */) {
+      this.onMessage(MSG_READY_TX)
+      return
+    }
+    if (code === 0x45 /* 'E' */) {
+      this.onMessage(MSG_READY_ERROR)
+      return
+    }
+    throw new ProtocolError(
+      'UNKNOWN_MESSAGE_TYPE',
+      `Invalid ReadyForQuery status: ${String.fromCharCode(code)}`,
+      tag
+    )
   }
 
   private parseBackendKeyDataFrame(
