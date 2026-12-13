@@ -83,25 +83,27 @@ const [profile, metrics] = await conn.pipeline([
 
 ## Benchmarks
 
-Measured against local PostgreSQL 16.16 using [benchmarks/run.mjs](./benchmarks/run.mjs) across 5 interleaved rounds (`Node v26.13.1`, `Apple M3 Max`, `tcp:127.0.0.1`, `pool.max=10`, `600ms/round`):
+Measured against local PostgreSQL 16.16 using [benchmarks/run.mjs](./benchmarks/run.mjs) under `node --disallow-code-generation-from-strings` across 15 interleaved rounds (`Node v26.13.1`, `Apple M3 Max`, `tcp:127.0.0.1`, `pool.max=10`, `800ms/round`, `300ms warmup`). All suites won `15/15` rounds (`p = 6.10e-5`, two-sided sign test) against both `postgres` and `pg`:
 
-| Workload        | `pg-neo` | `pg-neo` (`multiplexQueries`) | `postgres` |     `pg` |
-| :-------------- | -------: | ----------------------------: | ---------: | -------: |
-| `select1`       | 32,649/s |                      33,377/s |   31,688/s | 32,978/s |
-| `point`         | 25,477/s |                      25,722/s |   24,468/s | 20,266/s |
-| `concurrent100` |    674/s |                       1,413/s |      433/s |    637/s |
-| `pool`          |  1,992/s |                       2,885/s |      789/s |  1,943/s |
-| `rows10k`       |    280/s |                         282/s |      142/s |     95/s |
-| `wide20`        |    618/s |                         605/s |      351/s |    336/s |
-| `arrays`        |  1,505/s |                       1,507/s |    1,014/s |    686/s |
+| Workload        | `pg-neo` | `pg-neo` (`multiplexQueries`) | `postgres` |     `pg` |  vs best external |
+| :-------------- | -------: | ----------------------------: | ---------: | -------: | ----------------: |
+| `select1`       | 37,304/s |                      36,681/s |   28,989/s | 31,482/s |             1.17x |
+| `point`         | 31,272/s |                      30,893/s |   25,237/s | 20,943/s |             1.25x |
+| `concurrent100` |    768/s |                       1,997/s |      238/s |    612/s | 1.25x (3.26x mux) |
+| `insert`        | 19,339/s |                      19,417/s |    7,617/s | 14,943/s |             1.30x |
+| `pool`          |  2,445/s |                       3,649/s |      426/s |  1,896/s | 1.28x (1.93x mux) |
+| `rows10k`       |    295/s |                         298/s |      145/s |     99/s |             2.06x |
+| `wide20`        |    737/s |                         736/s |      392/s |    373/s |             1.88x |
+| `wide40`        |    667/s |                         669/s |      229/s |    274/s |             2.44x |
+| `arrays`        |  1,737/s |                       1,740/s |    1,016/s |    737/s |             1.71x |
 
-Run the full 12-workload suite locally with:
+Run all 12 TCP workloads locally with:
 
 ```bash
-pnpm build && npm --prefix benchmarks install --no-package-lock && node benchmarks/run.mjs
+pnpm build && npm --prefix benchmarks install --no-package-lock && node --disallow-code-generation-from-strings benchmarks/run.mjs --rounds 15 --duration 800 --warmup 300
 ```
 
-See [benchmarks/README.md](./benchmarks/README.md) and [docs/docs/concepts/performance.md](./docs/docs/concepts/performance.md) for all 12 TCP workloads, Unix domain socket numbers, and methodology.
+See [benchmarks/README.md](./benchmarks/README.md) and [docs/docs/concepts/performance.md](./docs/docs/concepts/performance.md) for all 12 TCP workloads, Unix domain socket numbers (up to 93,962/s on `select1`), PG 17/18/19 checks, and methodology.
 
 ## Scope & non-goals (`v0.1.0`)
 

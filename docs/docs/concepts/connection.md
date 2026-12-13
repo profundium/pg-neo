@@ -41,7 +41,7 @@ All `ConnectionConfig` fields can also be pre-validated with `resolveConnectionC
 | `'verify-ca'`   | Mandatory SSL                 | Against `sslrootcert` / system CAs | No                    |
 | `'verify-full'` | Mandatory SSL                 | Against `sslrootcert` / system CAs | Yes                   |
 
-For PostgreSQL 17+ servers, set `sslnegotiation: 'direct'` (or `?sslnegotiation=direct` in the URI) to open TLS immediately with the `postgresql` ALPN protocol and save an `SSLRequest` round-trip. Matching `libpq`, `sslnegotiation: 'direct'` requires `sslmode` `'require'`, `'verify-ca'`, or `'verify-full'`.
+For PostgreSQL 17+ servers, set `sslnegotiation: 'direct'` (or `?sslnegotiation=direct` in the URI) to open TLS immediately with the `postgresql` ALPN protocol (verified during TLS handshake) and save an `SSLRequest` round-trip. Matching `libpq`, `sslnegotiation: 'direct'` requires `sslmode` `'require'`, `'verify-ca'`, or `'verify-full'`.
 
 When connecting over TLS with SCRAM credentials, `pg-neo` negotiates `SCRAM-SHA-256-PLUS` using RFC 5929 `tls-server-end-point` channel binding whenever `channel_binding` is `'prefer'` or `'require'`.
 
