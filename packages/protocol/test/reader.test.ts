@@ -355,4 +355,27 @@ describe('FrameReader', () => {
       ProtocolError
     )
   })
+
+  it('rejects oversized BackendKeyData and invalid NegotiateProtocolVersion option counts', () => {
+    const reader = new FrameReader({ onMessage: () => {} })
+
+    // 4-byte processId + 257-byte secret key exceeds 260-byte v3.2 upper bound
+    expect(() =>
+      reader.push(frame(BackendTag.BackendKeyData, (p) => p.push(i32(1), Buffer.alloc(257, 1))))
+    ).toThrow(ProtocolError)
+    reader.reset()
+
+    // Negative unrecognizedCount
+    expect(() =>
+      reader.push(frame(BackendTag.NegotiateProtocolVersion, (p) => p.push(i32(2), i32(-1))))
+    ).toThrow(ProtocolError)
+    reader.reset()
+
+    // unrecognizedCount larger than remaining body bytes
+    expect(() =>
+      reader.push(
+        frame(BackendTag.NegotiateProtocolVersion, (p) => p.push(i32(2), i32(5), cstr('a')))
+      )
+    ).toThrow(ProtocolError)
+  })
 })

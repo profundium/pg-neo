@@ -133,10 +133,12 @@ function connectRawSocket(
         path: resolveUnixSocketPath(endpoint.host, endpoint.port),
       })
     } else {
-      socket = net.createConnection({
+      const tcpSocket = net.createConnection({
         host: endpoint.host,
         port: endpoint.port,
       })
+      tcpSocket.setNoDelay(true)
+      socket = tcpSocket
     }
   } catch (err) {
     return Promise.reject(
@@ -317,6 +319,22 @@ function upgradeToTls(
       ),
     attach: (resolve, reject) => {
       const onSecure = () => {
+        if (directAlpn && tlsSocket.alpnProtocol !== 'postgresql') {
+          const negotiated = tlsSocket.alpnProtocol
+          tlsSocket.destroy()
+          reject(
+            new ConnectionError(
+              'TLS_ERROR',
+              `Direct TLS ALPN negotiation failed: expected 'postgresql', got ${JSON.stringify(negotiated)}`,
+              {
+                outcome: 'not-sent',
+                host: endpoint.host,
+                port: endpoint.port,
+              }
+            )
+          )
+          return
+        }
         tlsSocket.setNoDelay(true)
         if (config.keepAlive) {
           tlsSocket.setKeepAlive(true, config.keepAliveInitialDelayMillis)
@@ -334,13 +352,24 @@ function upgradeToTls(
           })
         )
       }
+      const onClose = () => {
+        reject(
+          new ConnectionError('CONNECTION_CLOSED', 'Connection closed during TLS handshake', {
+            outcome: 'not-sent',
+            host: endpoint.host,
+            port: endpoint.port,
+          })
+        )
+      }
 
       tlsSocket.once('secureConnect', onSecure)
       tlsSocket.once('error', onError)
+      tlsSocket.once('close', onClose)
 
       return () => {
         tlsSocket.removeListener('secureConnect', onSecure)
         tlsSocket.removeListener('error', onError)
+        tlsSocket.removeListener('close', onClose)
       }
     },
   })

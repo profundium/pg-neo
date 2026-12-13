@@ -587,6 +587,13 @@ export class FrameReader {
     if (bodyLen < 8) {
       throw new ProtocolError('TRUNCATED_MESSAGE', 'Truncated BackendKeyData', tag)
     }
+    if (bodyLen > 260) {
+      throw new ProtocolError(
+        'INVALID_MESSAGE_LENGTH',
+        `BackendKeyData length ${bodyLen} exceeds maximum 260 bytes`,
+        tag
+      )
+    }
     const processId = buf.readInt32BE(bodyStart)
     const secretKey = Uint8Array.from(buf.subarray(bodyStart + 4, bodyStart + bodyLen))
     this.onMessage({ kind: 'BackendKeyData', processId, secretKey })
@@ -605,6 +612,13 @@ export class FrameReader {
     // PostgreSQL encodes PG_PROTOCOL(major, minor) = (major << 16) | minor in this Int32 field
     const newestMinorVersion = buf.readInt32BE(bodyStart) & 0xffff
     const unrecognizedCount = buf.readInt32BE(bodyStart + 4)
+    if (unrecognizedCount < 0 || unrecognizedCount > bodyLen - 8) {
+      throw new ProtocolError(
+        'INVALID_MESSAGE_LENGTH',
+        `Invalid NegotiateProtocolVersion option count ${unrecognizedCount}`,
+        tag
+      )
+    }
     let pos = bodyStart + 8
     const unrecognizedOptions: string[] = new Array(unrecognizedCount)
     for (let i = 0; i < unrecognizedCount; i++) {
