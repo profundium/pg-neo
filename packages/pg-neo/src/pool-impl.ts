@@ -428,6 +428,11 @@ export class Pool implements AsyncDisposable, PoolReleaseHost {
     textOrRequest: string | QueryRequest<T>,
     values?: ReadonlyArray<unknown>
   ): Promise<QueryResult<T>> {
+    if (this.closed) {
+      const err = new PoolError('POOL_CLOSED', 'Cannot acquire client from a closed Pool')
+      attachCallerStack(err)
+      return Promise.reject(err)
+    }
     const signal = typeof textOrRequest === 'string' ? undefined : textOrRequest.signal
     if (signal?.aborted) {
       const err = new QueryAbortedError(

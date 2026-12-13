@@ -760,5 +760,49 @@ describe('Pool', () => {
 
     shouldThrow = false
     await expect(pool.query('SELECT 2')).resolves.toMatchObject({ command: 'SELECT' })
+
+    // Closed pool keeps POOL_CLOSED precedence over an already-aborted signal
+    await pool.end()
+    const closedAc = new AbortController()
+    closedAc.abort()
+    await expect(pool.query({ text: 'SELECT 1', signal: closedAc.signal })).rejects.toSatisfy(
+      (err: unknown) => err instanceof PoolError && err.code === 'POOL_CLOSED'
+    )
+  })
+
+  it('multiplexes queries whose column aliases happen to be named names', async () => {
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const server = new FakePgServer({
+      onQuery: async ({ sql }) => {
+        if (sql.includes('HOLD')) await gate
+        return { fields: [], rows: [], command: 'SELECT 1' }
+      },
+    })
+    servers.push(server)
+    const port = await server.start()
+
+    const pool = new Pool({
+      host: '127.0.0.1',
+      port,
+      sslmode: 'disable',
+      max: 1,
+      maxWaitingClients: 0,
+      multiplexQueries: true,
+    })
+    pools.push(pool)
+
+    const warm = await pool.connect()
+    warm.release()
+
+    const first = pool.query('SELECT HOLD')
+    const second = pool.query('SELECT 1 AS names')
+    expect(pool.waitingCount).toBe(0)
+    release()
+    const [a, b] = await Promise.all([first, second])
+    expect(a.command).toBe('SELECT')
+    expect(b.command).toBe('SELECT')
   })
 })

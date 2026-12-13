@@ -8,7 +8,8 @@ const UNSUPPORTED_ENCODING_PATTERNS = {
   setConfig: /\bset_config\s*\(\s*(__S\d+__)\s*,\s*([^,)]+)/gi,
 } as const
 
-const MAY_CHANGE_ENCODING_RE = /client_encoding|set_config|\bnames\b/i
+const MAY_CHANGE_ENCODING_RE =
+  /client_encoding|set_config|\bset(?:\s|\/\*[\s\S]*?\*\/|--[^\r\n]*[\r\n])+names\b/i
 
 /** Fast pre-check for SQL statements that may mutate `client_encoding`. */
 export function mayModifyClientEncoding(sql: string): boolean {
