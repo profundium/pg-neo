@@ -10,7 +10,13 @@
     "pg-neo",
     "compat",
     "node-postgres",
-    "typescript"
+    "typescript",
+    "drizzle",
+    "kysely",
+    "knex",
+    "pg-pool",
+    "pg-cursor",
+    "pg-query-stream"
   ],
   "engines": {
     "node": ">=20.19.0"

@@ -2,10 +2,10 @@
 
 `pg-neo` targets Node.js `>= 20.19.0` and PostgreSQL wire protocols `v3.0` and `v3.2`, pairing a single-chunk fast-path `FrameReader` (`BorrowedDataRow`) and `DataView` binary codecs with bounded prepared-statement caches and explicit resource disposal (`Symbol.asyncDispose`).
 
-## Scope & boundaries (`v0.1.0`)
+## Scope & boundaries (`v0.1.x`)
 
 - **Included**: `Connection`, `Pool`, `ClusterPool`, `Transaction` with `savepoint()` and bounded retries, `Cursor`, `QueryStream`, SCRAM-SHA-256-PLUS, ALPN direct TLS (`v3.2`), safety budgets (`maxRows`, `maxResultBytes`, `maxQueueDepth`), and `@pg-neo/compat`.
-- **Not included in `v0.1.0`**: tagged-template `sql` helpers and auto-reconnecting `LISTEN`/`NOTIFY` or `COPY` stream wrappers (deferred to future releases on top of existing `ConnectionHooks` and `RawBatchHandler` internals), plus `pg-native` C bindings.
+- **Not included in `v0.1.x`**: tagged-template `sql` helpers and auto-reconnecting `LISTEN`/`NOTIFY` or `COPY` stream wrappers (deferred to future releases on top of existing `ConnectionHooks` and `RawBatchHandler` internals), plus `pg-native` C bindings.
 
 ## Requirements
 
