@@ -19,6 +19,41 @@ export default defineConfig({
 
   head: [
     ['link', { rel: 'icon', type: 'image/svg+xml', href: `${base}logo.svg` }],
+    ['meta', { property: 'og:type', content: 'website' }],
+    ['meta', { property: 'og:site_name', content: 'pg-neo' }],
+    [
+      'meta',
+      { property: 'og:title', content: 'pg-neo — TypeScript PostgreSQL Driver for Node.js' },
+    ],
+    [
+      'meta',
+      {
+        property: 'og:description',
+        content:
+          'Wire protocol v3.0 & v3.2, ALPN direct TLS, SCRAM-SHA-256-PLUS, zero-codegen binary codecs, pipelining, ClusterPool, and drop-in @pg-neo/compat.',
+      },
+    ],
+    ['meta', { property: 'og:url', content: 'https://profundium.github.io/pg-neo/' }],
+    ['meta', { property: 'og:image', content: 'https://profundium.github.io/pg-neo/og-image.png' }],
+    ['meta', { property: 'og:image:width', content: '1200' }],
+    ['meta', { property: 'og:image:height', content: '630' }],
+    ['meta', { name: 'twitter:card', content: 'summary_large_image' }],
+    [
+      'meta',
+      { name: 'twitter:title', content: 'pg-neo — TypeScript PostgreSQL Driver for Node.js' },
+    ],
+    [
+      'meta',
+      {
+        name: 'twitter:description',
+        content:
+          'Wire protocol v3.0 & v3.2, ALPN direct TLS, SCRAM-SHA-256-PLUS, zero-codegen binary codecs, pipelining, ClusterPool, and drop-in @pg-neo/compat.',
+      },
+    ],
+    [
+      'meta',
+      { name: 'twitter:image', content: 'https://profundium.github.io/pg-neo/og-image.png' },
+    ],
     ['link', { rel: 'preconnect', href: 'https://fonts.googleapis.com' }],
     ['link', { rel: 'preconnect', href: 'https://fonts.gstatic.com', crossorigin: '' }],
     [

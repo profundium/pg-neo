@@ -23,8 +23,23 @@ Note: architectural differences listed below describe wire and memory mechanisms
 | **Connection string `sslmode`** | Legacy aliases (`require` weakened unless overridden) | Strict `libpq` semantics in `@pg-neo/connection-string` (`disable`, `allow`, `prefer`, `require`, `verify-ca`, `verify-full`)                    |
 | **Resource cleanup**            | Manual `.end()` / `.release()`                        | `Symbol.asyncDispose` (`await using`) on connections, pools, pool clients, cursors, and streams                                                  |
 
-## When to stay on `pg` vs adopt `pg-neo`
+## Comparing `pg-neo` with `postgres` (Postgres.js)
+
+Teams evaluating a modern Node.js PostgreSQL driver usually compare `pg-neo` against `postgres` (`Postgres.js`) as well as `pg`. Both avoid `pg` v8's global mutable defaults and support pipelining, but they optimize for different adoption paths and protocol capabilities:
+
+| Area                                 | `pg-neo`                                                                      | `postgres` (`Postgres.js`)                           | `pg` (`node-postgres` v8)                      |
+| ------------------------------------ | ----------------------------------------------------------------------------- | ---------------------------------------------------- | ---------------------------------------------- |
+| **Primary API style**                | Positional `$1` queries + `tx()` + `pipeline()`                               | Tagged-template `sql`                                | Positional `$1` queries + callbacks/promises   |
+| **`pg` v8 / ORM drop-in**            | Yes via `@pg-neo/compat` (Drizzle, Kysely, Knex)                              | No (`postgres`-specific adapter required)            | Native `pg`                                    |
+| **Wire protocol & TLS**              | `v3.0` & `v3.2`, ALPN `sslnegotiation: 'direct'`, `SCRAM-SHA-256-PLUS`        | `v3.0`, standard `SSLRequest`, `SCRAM-SHA-256`       | `v3.0`, standard `SSLRequest`, `SCRAM-SHA-256` |
+| **Read/Write clustering**            | Built-in `ClusterPool` with cooldown failover                                 | Manual pool management                               | External / manual                              |
+| **Memory & abort caps**              | `AbortSignal` + `CancelRequest`, `maxRows`, `maxResultBytes`, `maxQueueDepth` | Partial (no `maxResultBytes` / `maxQueueDepth` caps) | `statement_timeout` / manual cancel            |
+| **Typed registries**                 | Immutable `TypeRegistry` (`'pg8'` / `'modern'`) per pool/conn/query           | Per-instance `types` config                          | Global mutable `pg.types`                      |
+| **`COPY` & auto-reconnect `LISTEN`** | Deferred (roadmap); `ConnectionHooks.onNotification` available today          | Built-in                                             | Via `pg-copy-streams` / manual reconnect       |
+
+## When to stay on `pg`, pick `postgres`, or adopt `pg-neo`
 
 - **When `pg` remains the simpler choice**: you rely on `pg-native` libpq C extensions (`@pg-neo/compat` exports `native: null`), depend on monkey-patching private `pg.Client.prototype` internals, or need a proven existing Node.js `< 20.19` deployment.
+- **When `postgres` (Postgres.js) is the better fit today**: you want tagged-template `sql` composition, built-in `COPY` streams, or auto-reconnecting `LISTEN`/`NOTIFY` out of the box and do not need `pg` v8 drop-in compatibility.
 - **Incremental compatibility (`@pg-neo/compat`)**: Replace `'pg'`, `'pg-pool'`, `'pg-cursor'`, `'pg-query-stream'`, and `'pg-types'` imports with `@pg-neo/compat` subpaths. Existing code using Drizzle, Kysely, Knex, or plain `pg.Pool` inherits bounded prepared statement eviction, strict libpq URI parsing, and safety budgets without rewriting query call sites.
-- **Native `pg-neo`**: Adopt `Connection`, `Pool`, `ClusterPool`, `pipeline()`, `tx()`, binary codecs, and `AbortSignal` directly when strict type isolation, cancel propagation, or read/write failover matters.
+- **Native `pg-neo`**: Adopt `Connection`, `Pool`, `ClusterPool`, `pipeline()`, `tx()`, binary codecs, and `AbortSignal` directly when strict type isolation, cancel propagation, PG 17–19 wire `v3.2`/ALPN/SCRAM-PLUS, or read/write failover matters.

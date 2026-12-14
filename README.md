@@ -1,6 +1,14 @@
 # pg-neo
 
+[![npm version](https://img.shields.io/npm/v/pg-neo)](https://www.npmjs.com/package/pg-neo)
+[![CI](https://github.com/profundium/pg-neo/actions/workflows/ci.yml/badge.svg)](https://github.com/profundium/pg-neo/actions/workflows/ci.yml)
+[![Node.js](https://img.shields.io/node/v/pg-neo)](https://www.npmjs.com/package/pg-neo)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/profundium/pg-neo/blob/master/LICENSE)
+[![Docs](https://img.shields.io/badge/docs-profundium.github.io%2Fpg--neo-38bdf8)](https://profundium.github.io/pg-neo/)
+
 TypeScript PostgreSQL driver for Node.js `>= 20.19.0` implementing wire protocol `v3.0` and `v3.2`, ALPN direct TLS, `DataView` binary codecs, bounded auto-prepare LRU caching, pipelining, read/write `ClusterPool`, and an opt-in `pg` v8 compatibility layer (`@pg-neo/compat`).
+
+[Documentation](https://profundium.github.io/pg-neo/) · [Migration guide](https://github.com/profundium/pg-neo/blob/master/MIGRATION.md) · [Benchmarks](https://github.com/profundium/pg-neo/blob/master/benchmarks/README.md) · [Examples](https://github.com/profundium/pg-neo/tree/master/examples)
 
 ## Why a separate core instead of patching `pg` v8
 
@@ -10,6 +18,21 @@ TypeScript PostgreSQL driver for Node.js `>= 20.19.0` implementing wire protocol
 
 1. **Native core (`pg-neo`)**: removes global parser mutation (`TypeRegistry` presets `'pg8'` and `'modern'`), bounds prepared-statement memory per connection (`prepare: { max: 256 }` with `Close('S')` eviction and PgBouncer `26000`/`42P05` fallback), decodes rows directly from wire buffers via `RowDecoder` and `CellDecoder`s, supports implicit extended-query pipelining alongside `pipeline()` batches and opt-in `Pool` `multiplexQueries`, adds `tx()` with `savepoint()` and retries on `40001`/`40P01`, and enforces explicit memory caps (`maxRows`, `maxResultBytes`, `maxQueueDepth`).
 2. **Compatibility layer (`@pg-neo/compat`)**: preserves `pg` v8 `Client`, `Pool`, `Query`, `Cursor`, `QueryStream`, `Submittable`, `TypeOverrides`, and callback/promise contracts for gradual migration and ORM adapters (Drizzle, Kysely, Knex).
+
+## Comparison: `pg-neo` vs `pg` vs `postgres`
+
+| Capability                                   | `pg-neo`                                                                        | `pg` (`node-postgres` v8)              | `postgres` (`Postgres.js`)                           |
+| -------------------------------------------- | ------------------------------------------------------------------------------- | -------------------------------------- | ---------------------------------------------------- |
+| **Wire protocol**                            | `v3.0` & `v3.2` (`negotiatedMinorVersion`)                                      | `v3.0`                                 | `v3.0`                                               |
+| **ALPN direct TLS & `SCRAM-SHA-256-PLUS`**   | Yes (`sslnegotiation: 'direct'`, `tls-server-end-point`)                        | No                                     | No                                                   |
+| **`pg` v8 / Drizzle / Kysely / Knex compat** | Drop-in via `@pg-neo/compat`                                                    | Native `pg`                            | Requires `postgres`-specific adapter                 |
+| **Wire decoding**                            | Text (`'pg8'`) or binary `DataView` codecs (`binaryMode: true`), zero-codegen   | Text default, `EventEmitter` per frame | Binary/text codecs                                   |
+| **Pipelining / multiplexing**                | Implicit extended pipelining + `conn.pipeline()` + opt-in `multiplexQueries`    | Sequential queue per client            | Automatic pipelining                                 |
+| **Primary/replica `ClusterPool`**            | Built-in (`least-busy` / `round-robin` / `random`, cooldown failover)           | No                                     | No                                                   |
+| **Cancellation & memory budgets**            | `AbortSignal` + `CancelRequest`, `maxRows` / `maxResultBytes` / `maxQueueDepth` | `statement_timeout` / manual cancel    | Partial (no `maxResultBytes` / `maxQueueDepth` caps) |
+| **Tagged-template `sql`, `COPY`, `LISTEN`**  | Deferred (roadmap); `ConnectionHooks.onNotification` available today            | External packages (`pg-copy-streams`)  | Built-in                                             |
+
+Pick `postgres` today if you want tagged-template `sql`, `COPY` streams, or auto-reconnecting `LISTEN`/`NOTIFY` out of the box. Pick `pg-neo` when you want `pg` v8 / ORM compatibility via `@pg-neo/compat`, PG 17–19 wire `v3.2` + ALPN TLS + `SCRAM-SHA-256-PLUS`, built-in `ClusterPool`, or explicit memory/abort budgets.
 
 ## Quick start
 
@@ -83,7 +106,7 @@ const [profile, metrics] = await conn.pipeline([
 
 ## Benchmarks
 
-Measured against local PostgreSQL 16.16 using [benchmarks/run.mjs](./benchmarks/run.mjs) under `node --disallow-code-generation-from-strings` across 15 interleaved rounds (`Node v26.13.1`, `Apple M3 Max`, `tcp:127.0.0.1`, `pool.max=10`, `800ms/round`, `300ms warmup`). All suites won `15/15` rounds (`p = 6.10e-5`, two-sided sign test) against both `postgres` and `pg`:
+Measured against local PostgreSQL 16.16 using [benchmarks/run.mjs](https://github.com/profundium/pg-neo/blob/master/benchmarks/run.mjs) under `node --disallow-code-generation-from-strings` across 15 interleaved rounds (`Node v26.13.1`, `Apple M3 Max`, `tcp:127.0.0.1`, `pool.max=10`, `800ms/round`, `300ms warmup`). All suites won `15/15` rounds (`p = 6.10e-5`, two-sided sign test) against both `postgres` and `pg`:
 
 | Workload        | `pg-neo` | `pg-neo` (`multiplexQueries`) | `postgres` |     `pg` |  vs best external |
 | :-------------- | -------: | ----------------------------: | ---------: | -------: | ----------------: |
@@ -103,9 +126,18 @@ Run all 12 TCP workloads locally with:
 pnpm build && npm --prefix benchmarks install --no-package-lock && node --disallow-code-generation-from-strings benchmarks/run.mjs --rounds 15 --duration 800 --warmup 300
 ```
 
-See [benchmarks/README.md](./benchmarks/README.md) and [docs/docs/concepts/performance.md](./docs/docs/concepts/performance.md) for all 12 TCP workloads, Unix domain socket numbers (up to 93,962/s on `select1`), PG 17/18/19 checks, and methodology.
+See [benchmarks/README.md](https://github.com/profundium/pg-neo/blob/master/benchmarks/README.md) and [docs/docs/concepts/performance.md](https://profundium.github.io/pg-neo/docs/concepts/performance) for all 12 TCP workloads, Unix domain socket numbers (up to 93,962/s on `select1`), PG 17/18/19 checks, and methodology.
 
-## Scope & non-goals (`v0.1.0`)
+## Examples
+
+Runnable TypeScript recipes live in [examples/](https://github.com/profundium/pg-neo/tree/master/examples):
+
+- [Drizzle ORM with `@pg-neo/compat`](https://github.com/profundium/pg-neo/blob/master/examples/drizzle-compat.ts)
+- [Kysely with `@pg-neo/compat`](https://github.com/profundium/pg-neo/blob/master/examples/kysely-compat.ts)
+- [Primary/replica routing with `ClusterPool`](https://github.com/profundium/pg-neo/blob/master/examples/cluster-pool.ts)
+- [PgBouncer transaction pooling, retries, and budgets](https://github.com/profundium/pg-neo/blob/master/examples/pgbouncer-transaction.ts)
+
+## Scope & roadmap (`v0.1.x`)
 
 - **Included**: Wire `v3.0`/`v3.2`, ALPN direct TLS (`sslnegotiation: 'direct'`), SCRAM-SHA-256-PLUS (`tls-server-end-point`), auto-prepare LRU, `pipeline()`, `Pool` (`WaitQueue`, direct handoff, `maxLifetimeJitter`, `testOnBorrow`, dirty-tx guard), `ClusterPool` (`least-busy` / `round-robin` / `random`, exponential cooldown, `fallbackToPrimary`), `Cursor`, `QueryStream`, `AbortSignal` + `CancelRequest`, `BudgetExceededError`, and `@pg-neo/compat`.
 - **Deferred to future releases**: tagged-template `sql` helper and auto-reconnecting `LISTEN`/`NOTIFY` or `COPY` stream wrappers (low-level `ConnectionHooks.onNotification` is available today).
@@ -120,4 +152,4 @@ pnpm docs:build    # production static build into docs/.vitepress/dist
 pnpm test          # run workspace test suite
 ```
 
-See [MIGRATION.md](./MIGRATION.md) for upgrading from `pg` v8, and [ARCHITECTURE.md](./ARCHITECTURE.md) for internal invariants.
+See [MIGRATION.md](https://github.com/profundium/pg-neo/blob/master/MIGRATION.md) for upgrading from `pg` v8, [ARCHITECTURE.md](https://github.com/profundium/pg-neo/blob/master/ARCHITECTURE.md) for internal invariants, and [SECURITY.md](https://github.com/profundium/pg-neo/blob/master/SECURITY.md) for reporting vulnerabilities.

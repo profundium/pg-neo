@@ -12,7 +12,14 @@
     "driver",
     "pg-neo",
     "typescript",
-    "pool"
+    "pool",
+    "pg-protocol",
+    "pipelining",
+    "prepared-statements",
+    "scram",
+    "cluster",
+    "drizzle",
+    "kysely"
   ],
   "engines": {
     "node": ">=20.19.0"
