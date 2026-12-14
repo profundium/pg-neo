@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.3](https://github.com/profundium/pg-neo/compare/v0.1.2...v0.1.3) (2026-12-14)
+
+
+### Documentation
+
+* add comparison tables, OG metadata, examples, and community files ([#6](https://github.com/profundium/pg-neo/issues/6)) ([5a97985](https://github.com/profundium/pg-neo/commit/5a9798551278e5877b16dd501b5adcb8e9093038))
+
 ## [0.1.2](https://github.com/profundium/pg-neo/compare/v0.1.1...v0.1.2) (2026-12-13)
 
 
