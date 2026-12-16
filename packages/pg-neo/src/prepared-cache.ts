@@ -3,6 +3,14 @@ import type { FieldDescription } from '@pg-neo/protocol'
 import type { WireFormat } from '@pg-neo/types'
 import type { RowDecoder } from './row-decoder.js'
 
+/** Format-specific cached payload and decoder view for a prepared statement. */
+export interface PreparedFormatView {
+  readonly fields: readonly FieldDescription[]
+  readonly resultFormats: readonly WireFormat[]
+  zeroParamPayload?: Buffer | undefined
+  rowDecoder?: RowDecoder | undefined
+}
+
 /** Cached server-side prepared statement metadata. */
 export interface PreparedStatementEntry {
   key: string
@@ -12,8 +20,12 @@ export interface PreparedStatementEntry {
   fields: readonly FieldDescription[]
   resultFormats: readonly WireFormat[]
   pending?: boolean | undefined
-  zeroParamPayload?: Buffer | undefined
   pipelinableSql?: boolean | undefined
+  textView?: PreparedFormatView | undefined
+  binaryView?: PreparedFormatView | undefined
+  /** @deprecated Superseded by `textView` / `binaryView`. */
+  zeroParamPayload?: Buffer | undefined
+  /** @deprecated Superseded by `textView` / `binaryView`. */
   rowDecoder?: RowDecoder | undefined
 }
 

@@ -860,4 +860,174 @@ describe('Pool', () => {
     expect(a.command).toBe('SELECT')
     expect(b.command).toBe('SELECT')
   })
+
+  it('rejects queued waiter without hanging or throwing on release when onAcquire throws', async () => {
+    const server = new FakePgServer()
+    servers.push(server)
+    const port = await server.start()
+
+    let remainingThrows = 0
+    const pool = new Pool({
+      host: '127.0.0.1',
+      port,
+      sslmode: 'disable',
+      max: 1,
+      hooks: {
+        onAcquire: () => {
+          if (remainingThrows > 0) {
+            remainingThrows--
+            throw new Error('waiter hook boom')
+          }
+        },
+      },
+    })
+    pools.push(pool)
+
+    const c1 = await pool.connect()
+    remainingThrows = 1
+    const waiter1 = pool.connect()
+    expect(pool.waitingCount).toBe(1)
+
+    expect(() => c1.release()).not.toThrow()
+    await expect(waiter1).rejects.toThrow('waiter hook boom')
+    expect(pool.idleCount).toBe(1)
+    await expect(pool.query('SELECT 1')).resolves.toMatchObject({ command: 'SELECT' })
+
+    // Iterative handoff across multiple queued waiters
+    const c2 = await pool.connect()
+    remainingThrows = 1
+    const wA = pool.connect()
+    const wB = pool.connect()
+    expect(pool.waitingCount).toBe(2)
+
+    expect(() => c2.release()).not.toThrow()
+    await expect(wA).rejects.toThrow('waiter hook boom')
+    const cB = await wB
+    await expect(cB.query('SELECT 2')).resolves.toMatchObject({ command: 'SELECT' })
+    cB.release()
+  })
+
+  it('destroys connection when onAcquire closes it before throwing during waiter handoff', async () => {
+    const server = new FakePgServer()
+    servers.push(server)
+    const port = await server.start()
+
+    let poisonNext = false
+    const pool = new Pool({
+      host: '127.0.0.1',
+      port,
+      sslmode: 'disable',
+      max: 1,
+      hooks: {
+        onAcquire: (conn) => {
+          if (poisonNext) {
+            poisonNext = false
+            void conn.close()
+            throw new Error('poisoned hook boom')
+          }
+        },
+      },
+    })
+    pools.push(pool)
+
+    const c1 = await pool.connect()
+    poisonNext = true
+    const waiter = pool.connect()
+    expect(pool.waitingCount).toBe(1)
+
+    expect(() => c1.release()).not.toThrow()
+    await expect(waiter).rejects.toThrow('poisoned hook boom')
+    await expect(pool.query('SELECT 1')).resolves.toMatchObject({ command: 'SELECT' })
+  })
+
+  it('destroys busy connection when onAcquire starts a query before throwing during waiter handoff', async () => {
+    let sawBegin = 0
+    const server = new FakePgServer({
+      onQuery: ({ sql }) => {
+        if (sql === 'BEGIN') sawBegin++
+        return { fields: [], rows: [], command: sql === 'BEGIN' ? 'BEGIN' : 'SELECT 0' }
+      },
+    })
+    servers.push(server)
+    const port = await server.start()
+
+    let startBusyThrow = false
+    const pool = new Pool({
+      host: '127.0.0.1',
+      port,
+      sslmode: 'disable',
+      max: 1,
+      hooks: {
+        onAcquire: (conn) => {
+          if (startBusyThrow) {
+            startBusyThrow = false
+            void conn.query({ text: 'BEGIN', binary: true }).catch(() => {})
+            throw new Error('busy hook boom')
+          }
+        },
+        onDirtyTransaction: () => {
+          throw new Error('dirty hook boom')
+        },
+      },
+    })
+    pools.push(pool)
+
+    const c1 = await pool.connect()
+    startBusyThrow = true
+    const w1 = pool.connect()
+    const w2 = pool.connect()
+
+    expect(() => c1.release()).not.toThrow()
+    await expect(w1).rejects.toThrow('busy hook boom')
+    const c2 = await w2
+    expect(c2.connection.txStatus).toBe('I')
+    expect(sawBegin).toBe(0)
+    await expect(c2.query('SELECT 1')).resolves.toMatchObject({ command: 'SELECT' })
+    c2.release()
+    expect(pool.stats().total).toBe(1)
+    expect(pool.stats().idle).toBe(1)
+  })
+
+  it('still destroys busy connection and replenishes pool when onAcquire, onRelease, and onDestroy all throw', async () => {
+    const server = new FakePgServer()
+    servers.push(server)
+    const port = await server.start()
+
+    let failAcquire = true
+    let failRelease = true
+    let failDestroy = true
+    const pool = new Pool({
+      host: '127.0.0.1',
+      port,
+      sslmode: 'disable',
+      max: 1,
+      hooks: {
+        onAcquire: (conn) => {
+          if (failAcquire) {
+            failAcquire = false
+            void conn.query({ text: 'SELECT 99', binary: true }).catch(() => {})
+            throw new Error('acquire boom')
+          }
+        },
+        onRelease: () => {
+          if (failRelease) {
+            failRelease = false
+            throw new Error('release boom')
+          }
+        },
+        onDestroy: () => {
+          if (failDestroy) {
+            failDestroy = false
+            throw new Error('destroy boom')
+          }
+        },
+      },
+    })
+    pools.push(pool)
+
+    await expect(pool.connect()).rejects.toThrow('acquire boom')
+    await expect(pool.query('SELECT 1')).resolves.toMatchObject({ command: 'SELECT' })
+    expect(pool.stats().total).toBe(1)
+    expect(pool.stats().idle).toBe(1)
+  })
 })

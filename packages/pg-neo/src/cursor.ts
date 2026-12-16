@@ -288,44 +288,54 @@ export class Cursor<T = Record<string, unknown>> implements AsyncIterable<T>, As
       this.finishBatch(ctrl, abortErr)
       return
     }
-    const registry = this.getRegistry(ctrl)
-    const binaryMode = this.useBinaryMode(ctrl)
-    const preferredFormat: WireFormat = binaryMode ? 1 : 0
+    try {
+      const registry = this.getRegistry(ctrl)
+      const binaryMode = this.useBinaryMode(ctrl)
+      const preferredFormat: WireFormat = binaryMode ? 1 : 0
 
-    this.paramOids = resolveParamOids(registry, this.values, preferredFormat)
+      this.paramOids = resolveParamOids(registry, this.values, preferredFormat)
 
-    const canPrepare = this.options.prepare !== false && ctrl.preparedCache.max > 0
-    this.cacheKey = canPrepare
-      ? PreparedStatementCache.makeKey(this.sql, this.paramOids, this.options.name)
-      : undefined
-    const cached = this.cacheKey !== undefined ? ctrl.preparedCache.get(this.cacheKey) : undefined
+      const canPrepare = this.options.prepare !== false && ctrl.preparedCache.max > 0
+      this.cacheKey = canPrepare
+        ? PreparedStatementCache.makeKey(this.sql, this.paramOids, this.options.name)
+        : undefined
+      const cached = this.cacheKey !== undefined ? ctrl.preparedCache.get(this.cacheKey) : undefined
 
-    if (cached !== undefined) {
-      this.cachedHit = true
-      this.stmtName = cached.name
-      this.paramOids = cached.paramTypes
-      this._fields = cached.fields
-      this.resultFormats = cached.resultFormats
-      this.phase = 'reading'
-      this.sendBindExecuteFlush(ctrl, this.pendingReadCount)
-      return
+      if (cached !== undefined && !cached.pending) {
+        this.cachedHit = true
+        this.stmtName = cached.name
+        this.paramOids = cached.paramTypes
+        this.resultFormats = cached.fields.map((field) =>
+          binaryMode && registry.hasBinaryCodec(field.dataTypeID) ? 1 : 0
+        )
+        this._fields = cached.fields.map((field, i) => ({
+          ...field,
+          format: this.resultFormats[i] ?? 0,
+        }))
+        this.phase = 'reading'
+        this.sendBindExecuteFlush(ctrl, this.pendingReadCount)
+        return
+      }
+
+      this.cachedHit = false
+      this.stmtName =
+        this.options.name ?? (canPrepare ? ctrl.preparedCache.nextStatementName() : '')
+
+      this.phase = 'preparing'
+      const bytes = ctrl.encoder
+        .begin()
+        .parse({
+          name: this.stmtName,
+          query: this.sql,
+          types: this.paramOids,
+        })
+        .describe('S', this.stmtName)
+        .flushMessage()
+        .flush()
+      ctrl.send(bytes)
+    } catch (err) {
+      this.finishBatch(ctrl, err instanceof Error ? err : new Error(String(err)))
     }
-
-    this.cachedHit = false
-    this.stmtName = this.options.name ?? (canPrepare ? ctrl.preparedCache.nextStatementName() : '')
-
-    this.phase = 'preparing'
-    const bytes = ctrl.encoder
-      .begin()
-      .parse({
-        name: this.stmtName,
-        query: this.sql,
-        types: this.paramOids,
-      })
-      .describe('S', this.stmtName)
-      .flushMessage()
-      .flush()
-    ctrl.send(bytes)
   }
 
   private sendBindExecuteFlush(ctrl: RawBatchController, maxRows: number): void {
@@ -493,13 +503,14 @@ export class Cursor<T = Record<string, unknown>> implements AsyncIterable<T>, As
     this._fields = formattedFields
 
     if (this.cacheKey !== undefined && this.stmtName !== '') {
+      const baseFields = fields.map((field) => ({ ...field, format: 0 as const }))
       const entry: PreparedStatementEntry = {
         key: this.cacheKey,
         name: this.stmtName,
         sql: this.sql,
         paramTypes: this.paramOids,
-        fields: formattedFields,
-        resultFormats: this.resultFormats,
+        fields: baseFields,
+        resultFormats: baseFields.map(() => 0 as const),
       }
       this.pendingEvictedStatementName = ctrl.preparedCache.set(entry)
     }
@@ -510,7 +521,18 @@ export class Cursor<T = Record<string, unknown>> implements AsyncIterable<T>, As
     }
 
     this.phase = 'reading'
-    this.sendBindExecuteFlush(ctrl, this.pendingReadCount)
+    try {
+      this.sendBindExecuteFlush(ctrl, this.pendingReadCount)
+    } catch (err) {
+      this.pendingError = err instanceof Error ? err : new Error(String(err))
+      this.phase = 'closing'
+      const enc = ctrl.encoder.begin()
+      if (this.pendingEvictedStatementName !== undefined) {
+        enc.close('S', this.pendingEvictedStatementName)
+        this.pendingEvictedStatementName = undefined
+      }
+      ctrl.send(enc.sync().flush())
+    }
   }
 
   private handleDataRow(row: BorrowedDataRow, ctrl: RawBatchController): void {

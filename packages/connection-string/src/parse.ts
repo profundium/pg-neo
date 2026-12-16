@@ -11,8 +11,67 @@ import type { HostEndpoint, ParsedConnectionString, ParseOptions } from './types
 const DEFAULT_PG_PORT = 5432
 const FORBIDDEN_PARAM_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
 
+function safeDecodeKey(rawKey: string): string {
+  try {
+    return decodeURIComponent(rawKey)
+  } catch {
+    return rawKey
+  }
+}
+
 function redactConnectionString(input: string): string {
-  return input.replace(/\/\/([^/:?#]+):([^@/?#]*)@/, '//$1:***@')
+  let result = input
+
+  // 1. URI authority userinfo password (matches splitConnectionUri: '/' or '?' ends authority)
+  const schemeSep = result.indexOf('//')
+  if (schemeSep !== -1) {
+    const authStart = schemeSep + 2
+    let authEnd = result.length
+    for (const delim of ['/', '?']) {
+      const idx = result.indexOf(delim, authStart)
+      if (idx !== -1 && idx < authEnd) {
+        authEnd = idx
+      }
+    }
+    if (authEnd > authStart) {
+      const atIdx = result.lastIndexOf('@', authEnd - 1)
+      if (atIdx >= authStart) {
+        const colonIdx = result.indexOf(':', authStart)
+        if (colonIdx !== -1 && colonIdx < atIdx) {
+          result = `${result.slice(0, colonIdx + 1)}***${result.slice(atIdx)}`
+        }
+      }
+    }
+
+    // 2. URI query string password / sslpassword (supports percent-encoded keys and '#' in values)
+    const queryIdx = result.indexOf('?', authStart)
+    if (queryIdx !== -1) {
+      const prefix = result.slice(0, queryIdx + 1)
+      const query = result.slice(queryIdx + 1)
+      const redactedQuery = query
+        .split('&')
+        .map((part) => {
+          const eqIdx = part.indexOf('=')
+          if (eqIdx === -1) return part
+          const rawKey = part.slice(0, eqIdx)
+          const lowerKey = safeDecodeKey(rawKey).toLowerCase()
+          if (lowerKey === 'password' || lowerKey === 'sslpassword') {
+            return `${rawKey}=***`
+          }
+          return part
+        })
+        .join('&')
+      result = `${prefix}${redactedQuery}`
+    }
+  }
+
+  // 3. libpq key=value password / sslpassword (bare with escaped spaces/newlines, single/double-quoted, or unclosed quote)
+  result = result.replace(
+    /(^|\s)((?:ssl)?password\s*=\s*)(?:'(?:\\.|''|[^'\\])*(?:'|$)|"(?:\\.|[^"\\])*(?:"|$)|(?:\\[\s\S]|[^\s])*)/gi,
+    '$1$2***'
+  )
+
+  return result
 }
 
 function decodeComponent(value: string, contextInput: string): string {

@@ -52,6 +52,16 @@ describe('binary-codecs', () => {
     expect(decodeInt8StringBinary(encodeInt8Binary(9223372036854775807n))).toBe(
       '9223372036854775807'
     )
+    expect(decodeInt8Binary(encodeInt8Binary('0'))).toBe(0n)
+    expect(decodeInt8Binary(encodeInt8Binary('-42'))).toBe(-42n)
+    expect(decodeInt8Binary(encodeInt8Binary('+123'))).toBe(123n)
+    expect(decodeInt8Binary(encodeInt8Binary('  9223372036854775807  '))).toBe(9223372036854775807n)
+    for (const bad of ['', '   ', '0x10', '0b10', '0o10', '1_000', '1.0', '+ 1', '1e5']) {
+      expect(() => encodeInt8Binary(bad)).toThrow(SyntaxError)
+    }
+    expect(() => encodeInt8Binary('9223372036854775808')).toThrow(RangeError)
+    expect(() => encodeInt8Binary('-9223372036854775809')).toThrow(RangeError)
+    expect(() => encodeInt8Binary(Number.MAX_SAFE_INTEGER + 2)).toThrow(RangeError)
 
     expect(decodeFloat4Binary(encodeFloat4Binary(1.5))).toBe(1.5)
     expect(decodeFloat8Binary(encodeFloat8Binary(-123456.789012))).toBeCloseTo(-123456.789012)
@@ -72,7 +82,25 @@ describe('binary-codecs', () => {
 
     const uuid = '550e8400-e29b-41d4-a716-446655440000'
     expect(decodeUuidBinary(encodeUuidBinary(uuid))).toBe(uuid)
-    expect(() => encodeUuidBinary('bad-uuid')).toThrow(SyntaxError)
+    expect(decodeUuidBinary(encodeUuidBinary(`{${uuid}}`))).toBe(uuid)
+    expect(decodeUuidBinary(encodeUuidBinary('{550e8400e29b41d4a716446655440000}'))).toBe(uuid)
+    expect(decodeUuidBinary(encodeUuidBinary(`  {${uuid}}  `))).toBe(uuid)
+    expect(decodeUuidBinary(encodeUuidBinary('550e8400e29b41d4a716446655440000'))).toBe(uuid)
+    expect(decodeUuidBinary(encodeUuidBinary('550e-8400-e29b-41d4-a716-4466-5544-0000'))).toBe(uuid)
+    for (const badUuid of [
+      'bad-uuid',
+      `{${uuid}`,
+      `${uuid}}`,
+      `{{${uuid}}}`,
+      `{ ${uuid} }`,
+      `-${uuid}`,
+      `${uuid}-`,
+      '550e8400--e29b-41d4-a716-446655440000',
+      '5-50e8400e29b41d4a716446655440000',
+      '55-0e8400e29b41d4a716446655440000',
+    ]) {
+      expect(() => encodeUuidBinary(badUuid)).toThrow(SyntaxError)
+    }
     expect(() => decodeUuidBinary(new Uint8Array(15))).toThrow(RangeError)
 
     const obj = { ok: true, items: [1, 'x'] }
@@ -162,7 +190,42 @@ describe('binary-codecs', () => {
       expect(decodeNumericBinary(encodeNumericBinary(c))).toBe(c)
     }
 
-    expect(() => encodeNumericBinary('abc')).toThrow(SyntaxError)
+    const expCases: Array<[string | number, string]> = [
+      ['1e5', '100000'],
+      [1e-7, '0.0000001'],
+      [1e21, '1000000000000000000000'],
+      ['-1.5e-3', '-0.0015'],
+      ['1.20e1', '12.0'],
+      ['1.20e2', '120'],
+      ['.5e2', '50'],
+      ['5.e2', '500'],
+      ['0e5', '0'],
+      ['0e-5', '0.00000'],
+      ['-0.00e-3', '0.00000'],
+    ]
+    for (const [input, expected] of expCases) {
+      expect(decodeNumericBinary(encodeNumericBinary(input))).toBe(expected)
+    }
+
+    const huge = encodeNumericBinary('1e10000')
+    const hugeView = new DataView(huge.buffer)
+    expect(hugeView.getInt16(0, false)).toBe(1)
+    expect(hugeView.getInt16(2, false)).toBe(2500)
+    expect(hugeView.getUint16(6, false)).toBe(0)
+    expect(hugeView.getUint16(8, false)).toBe(1)
+
+    const wide = '1'.repeat(131072)
+    const wideEncoded = encodeNumericBinary(wide)
+    const wideView = new DataView(wideEncoded.buffer)
+    expect(wideView.getUint16(0, false)).toBe(32768)
+    expect(wideView.getInt16(2, false)).toBe(32767)
+    expect(decodeNumericBinary(wideEncoded)).toBe(wide)
+
+    for (const badNumeric of ['abc', '1e', 'e5', '.e5', '1e5.5']) {
+      expect(() => encodeNumericBinary(badNumeric)).toThrow(SyntaxError)
+    }
+    expect(() => encodeNumericBinary('1e-20000')).toThrow(RangeError)
+    expect(() => encodeNumericBinary('1e200000')).toThrow(RangeError)
     expect(() => decodeNumericBinary(new Uint8Array(4))).toThrow(RangeError)
 
     const badSign = new Uint8Array(8)

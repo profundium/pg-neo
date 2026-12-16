@@ -40,6 +40,60 @@ describe('parse', () => {
     expect(() => parse('')).toThrow(/must not be empty/)
     expect(() => parse('mysql://alice:supersecret@localhost/db')).toThrow(/alice:\*\*\*@localhost/)
     expect(() => parse('postgresql://alice:supersecret@host/%ZZ')).toThrow(/alice:\*\*\*@host/)
+
+    const cases: Array<[string, string, string]> = [
+      ['postgresql://:supersecret@host/%ZZ', 'supersecret', '://:***@host'],
+      ['postgresql://alice:sec@ret@host/%ZZ', 'sec@ret', 'alice:***@host'],
+      ['postgresql://host/%ZZ?password=supersecret', 'supersecret', '?password=***'],
+      [
+        'postgresql://host/%ZZ?user=alice&sslpassword=supersecret&sslmode=require',
+        'supersecret',
+        '&sslpassword=***&sslmode=require',
+      ],
+      ['postgresql://host/db?password=supersecret&host=', 'supersecret', '?password=***&host='],
+      ['postgresql://host/%ZZ?PASSWORD=supersecret', 'supersecret', '?PASSWORD=***'],
+      ['postgresql://host/%ZZ?%70assword=sentinel', 'sentinel', '?%70assword=***'],
+      ['postgresql://u:demo#tail@host/%ZZ', 'tail', 'u:***@host'],
+      ['postgresql://host/db?password=demo#tail&host=', 'tail', '?password=***&host='],
+      [
+        'host=localhost user=postgres password=supersecret dbname=test',
+        'supersecret',
+        'password=*** dbname=test',
+      ],
+      [
+        'host=localhost sslpassword=supersecret dbname=test',
+        'supersecret',
+        'sslpassword=*** dbname=test',
+      ],
+      ['host=local password=demo\\ tail dbname=test', 'tail', 'password=*** dbname=test'],
+      ['host=local password=demo\\\ntail dbname=test', 'tail', 'password=*** dbname=test'],
+      [
+        "host=localhost password='my \\'secret\\' pass' dbname=test",
+        'secret',
+        'password=*** dbname=test',
+      ],
+      ["host=localhost password='unclosed secret", 'unclosed secret', 'password=***'],
+    ]
+
+    for (const [connStr, secret, expectedMasked] of cases) {
+      let message = ''
+      try {
+        parse(connStr)
+      } catch (err) {
+        message = (err as Error).message
+      }
+      expect(message).not.toBe('')
+      expect(message).not.toContain(secret)
+      expect(message).toContain(expectedMasked)
+    }
+
+    let nonSecretMsg = ''
+    try {
+      parse('postgresql://alice@host/%ZZ?mypassword=visible')
+    } catch (err) {
+      nonSecretMsg = (err as Error).message
+    }
+    expect(nonSecretMsg).toContain('mypassword=visible')
   })
 
   it('parses unix socket shortcut strings', () => {
