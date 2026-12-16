@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.4](https://github.com/profundium/pg-neo/compare/v0.1.3...v0.1.4) (2026-12-16)
+
+
+### Bug Fixes
+
+* resolve binaryMode abort/cache/multi-statement, codecs, redaction, and pool handoff bugs ([#8](https://github.com/profundium/pg-neo/issues/8)) ([1155e4e](https://github.com/profundium/pg-neo/commit/1155e4eb8bf0dfb4ae01226ff94a3c90acc85e0f))
+
 ## [0.1.3](https://github.com/profundium/pg-neo/compare/v0.1.2...v0.1.3) (2026-12-14)
 
 

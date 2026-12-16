@@ -1,6 +1,6 @@
 {
   "name": "@pg-neo/compat",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "description": "node-postgres (pg v8) compatibility layer built on top of pg-neo",
   "license": "MIT",
   "keywords": [
