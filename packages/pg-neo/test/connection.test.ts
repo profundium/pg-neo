@@ -1719,4 +1719,391 @@ describe('Connection implicit pipelining and protocol safety regressions', () =>
     )
     expect(conn.state).toBe('broken')
   })
+
+  it('aborts and times out during binaryMode preflight ensurePrepared and recovers after ReadyForQuery', async () => {
+    let mainSock: net.Socket | undefined
+    let preflightCount = 0
+    const { port } = await startRawMockServer((sock, frames) => {
+      mainSock = sock
+      const tags = frames.map((f) => f.tag)
+      if (tags.includes(FrontendTag.Parse) && tags.includes(FrontendTag.Sync)) {
+        preflightCount++
+        if (preflightCount <= 2) {
+          // Stall Parse+Describe('S')+Sync so abort/timeout fires mid-preflight
+          return
+        }
+        // Subsequent query succeeds normally
+        sock.write(
+          Buffer.concat([
+            makeEmptyPacket(BackendTag.ParseComplete),
+            makePacket(BackendTag.ParameterDescription, Buffer.alloc(2)),
+            makeEmptyPacket(BackendTag.NoData),
+            makePacket(BackendTag.ReadyForQuery, Buffer.from('I')),
+          ])
+        )
+      } else if (tags.includes(FrontendTag.Execute)) {
+        sock.write(
+          Buffer.concat([
+            makeEmptyPacket(BackendTag.BindComplete),
+            makePacket(BackendTag.CommandComplete, Buffer.from('SELECT 0\0')),
+            makePacket(BackendTag.ReadyForQuery, Buffer.from('I')),
+          ])
+        )
+      }
+    })
+
+    const conn = await Connection.connect({
+      host: '127.0.0.1',
+      port,
+      user: 'alice',
+      database: 'mydb',
+      sslmode: 'disable',
+      binaryMode: true,
+    })
+    cleanups.push(() => conn.close().catch(() => {}))
+
+    // 1. AbortSignal fires during stalled ensurePrepared
+    const ac = new AbortController()
+    const abortedQuery = conn.query({ text: 'SELECT PREFLIGHT_ABORT', signal: ac.signal })
+    await new Promise((r) => setTimeout(r, 15))
+    ac.abort()
+    await expect(abortedQuery).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof QueryAbortedError &&
+        err.code === 'QUERY_ABORTED' &&
+        err.outcome === 'unknown'
+    )
+
+    // Server drains cancelled preflight
+    mainSock!.write(
+      Buffer.concat([
+        makeEmptyPacket(BackendTag.ParseComplete),
+        encodeErrorResponse({ code: '57014', message: 'canceling statement due to user request' }),
+        makePacket(BackendTag.ReadyForQuery, Buffer.from('I')),
+      ])
+    )
+    await new Promise((r) => setTimeout(r, 15))
+
+    // 2. timeoutMs fires during stalled ensurePrepared
+    const timedOutQuery = conn.query({ text: 'SELECT PREFLIGHT_TIMEOUT', timeoutMs: 20 })
+    await expect(timedOutQuery).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof QueryAbortedError &&
+        err.code === 'QUERY_TIMEOUT' &&
+        err.outcome === 'unknown'
+    )
+
+    // Server drains timed-out preflight
+    mainSock!.write(
+      Buffer.concat([
+        encodeErrorResponse({
+          code: '57014',
+          message: 'canceling statement due to statement timeout',
+        }),
+        makePacket(BackendTag.ReadyForQuery, Buffer.from('I')),
+      ])
+    )
+    await new Promise((r) => setTimeout(r, 15))
+
+    // 3. Connection recovers, pending cache entries were cleaned, and subsequent binary query succeeds
+    await expect(conn.query('SELECT PREFLIGHT_ABORT')).resolves.toMatchObject({ command: 'SELECT' })
+    expect(preflightCount).toBe(3)
+  })
+
+  it('aborts pipeline() during binaryMode ensurePrepared when options.signal aborts', async () => {
+    let mainSock: net.Socket | undefined
+    const { port } = await startRawMockServer((sock, frames) => {
+      mainSock = sock
+      if (frames.some((f) => f.tag === FrontendTag.Parse)) {
+        // Stall preflight
+      }
+    })
+
+    const conn = await Connection.connect({
+      host: '127.0.0.1',
+      port,
+      user: 'alice',
+      database: 'mydb',
+      sslmode: 'disable',
+      binaryMode: true,
+    })
+    cleanups.push(() => conn.close().catch(() => {}))
+
+    const ac = new AbortController()
+    const pipePromise = conn.pipeline(['SELECT PIPE_PREFLIGHT'], { signal: ac.signal })
+    await new Promise((r) => setTimeout(r, 15))
+    ac.abort()
+    await expect(pipePromise).rejects.toSatisfy(
+      (err: unknown) => err instanceof QueryAbortedError && err.code === 'QUERY_ABORTED'
+    )
+
+    mainSock!.write(
+      Buffer.concat([
+        encodeErrorResponse({ code: '57014', message: 'canceling statement due to user request' }),
+        makePacket(BackendTag.ReadyForQuery, Buffer.from('I')),
+      ])
+    )
+  })
+
+  it('respects per-query binary flag after prepared cache population for 0-param, parameterized, and named queries', async () => {
+    const observedFormats: Array<{ sql: string; resultFormats: number[]; paramFormats: number[] }> =
+      []
+    const fields = [makeField('n', OID.INT4, 0, 1)]
+    const { server, connect } = await startHelperServer({
+      onDescribe: (sql) => ({
+        fields,
+        paramTypes: sql.includes('$1') ? [OID.INT4] : [],
+      }),
+      onQuery: ({ sql, resultFormats, paramFormats, params }) => {
+        observedFormats.push({
+          sql,
+          resultFormats: [...resultFormats],
+          paramFormats: [...paramFormats],
+        })
+        const isBinaryOut = resultFormats[0] === 1
+        const val =
+          params.length > 0
+            ? paramFormats[0] === 1
+              ? (params[0] as Buffer).readInt32BE(0)
+              : Number(params[0])
+            : sql.includes('100')
+              ? 100
+              : sql.includes('43')
+                ? 43
+                : 42
+        return {
+          fields,
+          rows: [[isBinaryOut ? Buffer.from(int4Bytes(val)) : String(val)]],
+          command: 'SELECT 1',
+        }
+      },
+    })
+
+    const conn = await connect({ binaryMode: false })
+
+    // 1. 0-param fast path: cached text -> per-query binary: true, and cached binary -> binary: false
+    await expect(conn.query({ text: 'SELECT 42', binary: false })).resolves.toMatchObject({
+      rows: [{ n: 42 }],
+    })
+    await expect(conn.query({ text: 'SELECT 42', binary: true })).resolves.toMatchObject({
+      rows: [{ n: 42 }],
+    })
+    expect(observedFormats[0]?.resultFormats).toEqual([0])
+    expect(observedFormats[1]?.resultFormats).toEqual([1])
+
+    await expect(conn.query({ text: 'SELECT 43', binary: true })).resolves.toMatchObject({
+      rows: [{ n: 43 }],
+    })
+    await expect(conn.query({ text: 'SELECT 43', binary: false })).resolves.toMatchObject({
+      rows: [{ n: 43 }],
+    })
+    expect(observedFormats[2]?.resultFormats).toEqual([1])
+    expect(observedFormats[3]?.resultFormats).toEqual([0])
+
+    // 2. Parameterized: cached binary -> per-query binary: false
+    await expect(
+      conn.query({ text: 'SELECT $1::int4 AS n', values: [7], binary: true })
+    ).resolves.toMatchObject({ rows: [{ n: 7 }] })
+    await expect(
+      conn.query({ text: 'SELECT $1::int4 AS n', values: [9], binary: false })
+    ).resolves.toMatchObject({ rows: [{ n: 9 }] })
+    expect(observedFormats[4]).toMatchObject({ resultFormats: [1], paramFormats: [1] })
+    expect(observedFormats[5]).toMatchObject({ resultFormats: [0], paramFormats: [] })
+
+    // 3. Explicit named query reused across binary: false -> binary: true (and named-only) without duplicate Parse
+    const parsesBeforeNamed = server.messages.filter((m) => m.tag === 'P').length
+    await expect(
+      conn.query({ name: 'shared_named', text: 'SELECT 100 AS n', binary: false })
+    ).resolves.toMatchObject({ rows: [{ n: 100 }] })
+    await expect(
+      conn.query({ name: 'shared_named', text: 'SELECT 100 AS n', binary: true })
+    ).resolves.toMatchObject({ rows: [{ n: 100 }] })
+    await expect(conn.query({ name: 'shared_named', binary: false })).resolves.toMatchObject({
+      rows: [{ n: 100 }],
+    })
+    await expect(conn.query({ name: 'shared_named', binary: true })).resolves.toMatchObject({
+      rows: [{ n: 100 }],
+    })
+    expect(server.messages.filter((m) => m.tag === 'P').length).toBe(parsesBeforeNamed + 1)
+    expect(observedFormats[6]?.resultFormats).toEqual([0])
+    expect(observedFormats[7]?.resultFormats).toEqual([1])
+    expect(observedFormats[8]?.resultFormats).toEqual([0])
+    expect(observedFormats[9]?.resultFormats).toEqual([1])
+  })
+
+  it('executes parameterless multi-statement SQL via Simple Query even when binaryMode or binary is true', async () => {
+    const { server, connect } = await startHelperServer({
+      onQuery: ({ sql }) => {
+        if (sql.includes(';')) {
+          return [
+            { fields: [makeField('a', OID.INT4)], rows: [['1']], command: 'SELECT 1' },
+            { fields: [makeField('b', OID.INT4)], rows: [['2']], command: 'SELECT 1' },
+          ]
+        }
+        return { fields: [], rows: [], command: 'SELECT 0' }
+      },
+    })
+
+    const conn = await connect({ binaryMode: true })
+    const results1: number[] = []
+    const last1 = await conn.query<{ a?: number; b?: number }>({
+      text: 'SELECT 1 AS a; SELECT 2 AS b',
+      onSimpleResult: (r) => {
+        results1.push((r.rows[0]?.a ?? r.rows[0]?.b) as number)
+      },
+    })
+    expect(results1).toEqual([1, 2])
+    expect(last1.rows).toEqual([{ b: 2 }])
+
+    const connText = await connect({ binaryMode: false })
+    const results2: number[] = []
+    await connText.query<{ a?: number; b?: number }>({
+      text: 'SELECT 1 AS a; SELECT 2 AS b',
+      binary: true,
+      onSimpleResult: (r) => {
+        results2.push((r.rows[0]?.a ?? r.rows[0]?.b) as number)
+      },
+    })
+    expect(results2).toEqual([1, 2])
+    expect(server.messages.filter((m) => m.tag === 'Q')).toHaveLength(2)
+    expect(server.messages.filter((m) => m.tag === 'P')).toHaveLength(0)
+  })
+
+  it('preserves evicted statement Close(S) when queued binary preflight is aborted before sending', async () => {
+    let releaseSlow!: () => void
+    const slowGate = new Promise<void>((resolve) => {
+      releaseSlow = resolve
+    })
+    const activeStatements = new Set<string>()
+    const { connect } = await startHelperServer({
+      onDescribe: () => ({ fields: [makeField('v', OID.INT4)] }),
+      onQuery: async ({ sql }) => {
+        if (sql.includes('SLOW')) {
+          await slowGate
+        }
+        return { fields: [makeField('v', OID.INT4)], rows: [['1']], command: 'SELECT 1' }
+      },
+    })
+
+    // Also track Close/Parse ordering on the server via raw mock server
+    const seenTags: Array<{ tag: string; name?: string }> = []
+    const { port } = await startRawMockServer((sock, frames) => {
+      for (const f of frames) {
+        if (f.tag === FrontendTag.Query) {
+          seenTags.push({ tag: 'Q' })
+          void slowGate.then(() => {
+            sock.write(
+              Buffer.concat([
+                makePacket(BackendTag.CommandComplete, Buffer.from('SELECT 0\0')),
+                makePacket(BackendTag.ReadyForQuery, Buffer.from('I')),
+              ])
+            )
+          })
+        } else if (f.tag === FrontendTag.Close) {
+          const kind = String.fromCharCode(f.payload[0]!)
+          const end = f.payload.indexOf(0, 1)
+          const name = f.payload.subarray(1, end === -1 ? f.payload.length : end).toString('utf8')
+          if (kind === 'S') activeStatements.delete(name)
+          seenTags.push({ tag: 'C', name })
+        } else if (f.tag === FrontendTag.Parse) {
+          const end = f.payload.indexOf(0)
+          const name = f.payload.subarray(0, end === -1 ? f.payload.length : end).toString('utf8')
+          if (activeStatements.has(name)) {
+            sock.write(
+              encodeErrorResponse({
+                code: '42P05',
+                message: `prepared statement "${name}" already exists`,
+              })
+            )
+            return
+          }
+          activeStatements.add(name)
+          seenTags.push({ tag: 'P', name })
+          sock.write(makeEmptyPacket(BackendTag.ParseComplete))
+        } else if (f.tag === FrontendTag.Describe) {
+          sock.write(
+            Buffer.concat([
+              makePacket(BackendTag.ParameterDescription, Buffer.alloc(2)),
+              makeEmptyPacket(BackendTag.NoData),
+            ])
+          )
+        } else if (f.tag === FrontendTag.Bind) {
+          sock.write(makeEmptyPacket(BackendTag.BindComplete))
+        } else if (f.tag === FrontendTag.Execute) {
+          sock.write(makePacket(BackendTag.CommandComplete, Buffer.from('SELECT 0\0')))
+        } else if (f.tag === FrontendTag.Sync) {
+          sock.write(makePacket(BackendTag.ReadyForQuery, Buffer.from('I')))
+        }
+      }
+    })
+    void connect
+
+    const conn = await Connection.connect({
+      host: '127.0.0.1',
+      port,
+      user: 'alice',
+      database: 'mydb',
+      sslmode: 'disable',
+      prepare: { max: 1 },
+    })
+    cleanups.push(() => conn.close().catch(() => {}))
+
+    // 1. Prepare named statement A
+    await conn.query({ name: 'stmt_a', text: 'SELECT 1' })
+    expect(activeStatements.has('stmt_a')).toBe(true)
+
+    // 2. Hold connection with a slow Simple Query
+    const slow = conn.query({ text: 'SELECT SLOW', prepare: false })
+
+    // 3. Queue binary statement B (evicts stmt_a) and immediately abort while queued
+    const ac = new AbortController()
+    const abortedB = conn.query({
+      name: 'stmt_b',
+      text: 'SELECT 2',
+      binary: true,
+      signal: ac.signal,
+    })
+    ac.abort()
+
+    await expect(abortedB).rejects.toSatisfy(
+      (err: unknown) => err instanceof QueryAbortedError && err.outcome === 'not-sent'
+    )
+
+    releaseSlow()
+    await slow
+
+    // 4. Re-running stmt_a must close stmt_a before re-parsing (no 42P05)
+    await expect(conn.query({ name: 'stmt_a', text: 'SELECT 1' })).resolves.toMatchObject({
+      command: 'SELECT',
+    })
+    const closeIdx = seenTags.findIndex((t) => t.tag === 'C' && t.name === 'stmt_a')
+    const secondParseIdx = seenTags.findLastIndex((t) => t.tag === 'P' && t.name === 'stmt_a')
+    expect(closeIdx).toBeGreaterThan(-1)
+    expect(secondParseIdx).toBeGreaterThan(closeIdx)
+  })
+
+  it('isolates cached field metadata from caller mutations to QueryResult.fields', async () => {
+    const fields = [makeField('id', OID.INT4, 0, 1)]
+    const { connect } = await startHelperServer({
+      onDescribe: () => ({ fields }),
+      onQuery: ({ resultFormats }) => ({
+        fields,
+        rows: [[resultFormats[0] === 1 ? Buffer.from(int4Bytes(17)) : '17']],
+        command: 'SELECT 1',
+      }),
+    })
+
+    const conn = await connect({ binaryMode: false })
+    const res1 = await conn.query('SELECT 17 AS id')
+    res1.fields[0]!.name = 'changed_by_caller'
+
+    const res2 = await conn.query({ text: 'SELECT 17 AS id', binary: true })
+    expect(res2.rows).toEqual([{ id: 17 }])
+    expect(res2.fields[0]?.name).toBe('id')
+    res2.fields[0]!.name = 'changed_on_hit'
+
+    const res3 = await conn.query({ text: 'SELECT 17 AS id', binary: true })
+    expect(res3.rows).toEqual([{ id: 17 }])
+    expect(res3.fields[0]?.name).toBe('id')
+  })
 })

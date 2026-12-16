@@ -124,12 +124,22 @@ export function decodeInt8StringBinary(bytes: Uint8Array): string {
   return decodeInt8Binary(bytes).toString()
 }
 
-/** Encodes `bigint` or safe integer into PostgreSQL binary `int8`. */
+/** Encodes `bigint`, safe integer, or decimal integer string into PostgreSQL binary `int8`. */
 export function encodeInt8Binary(value: bigint | number | string): Uint8Array {
-  if (typeof value === 'number' && !Number.isInteger(value)) {
-    throw new RangeError(`Value ${value} is not an integer`)
+  let big: bigint
+  if (typeof value === 'bigint') {
+    big = value
+  } else if (typeof value === 'number') {
+    if (!Number.isSafeInteger(value)) {
+      throw new RangeError(`Value ${value} is not a safe integer`)
+    }
+    big = BigInt(value)
+  } else {
+    if (!/^\s*[+-]?\d+\s*$/.test(value)) {
+      throw new SyntaxError(`Invalid int8 value: ${value}`)
+    }
+    big = BigInt(value.trim())
   }
-  const big = typeof value === 'bigint' ? value : BigInt(value)
   if (big < INT8_MIN || big > INT8_MAX) {
     throw new RangeError(`Value ${value} is out of int8 range`)
   }
@@ -248,13 +258,16 @@ export function decodeUuidBinary(bytes: Uint8Array): string {
   )
 }
 
-/** Encodes UUID string into 16 binary bytes. */
+/** Encodes UUID string (standard, compact, 4-hex hyphenated, or `{...}` wrapped) into 16 binary bytes. */
 export function encodeUuidBinary(uuid: string): Uint8Array {
-  const hex = uuid.replaceAll('-', '')
-  if (hex.length !== 32 || !/^[0-9a-fA-F]{32}$/.test(hex)) {
+  let body = uuid.trim()
+  if (body.startsWith('{') && body.endsWith('}')) {
+    body = body.slice(1, -1)
+  }
+  if (!/^(?:[0-9a-fA-F]{4}-?){7}[0-9a-fA-F]{4}$/.test(body)) {
     throw new SyntaxError(`Invalid UUID string: ${uuid}`)
   }
-  return Buffer.from(hex, 'hex')
+  return Buffer.from(body.replaceAll('-', ''), 'hex')
 }
 
 /** Decodes PostgreSQL binary `date` (4-byte signed days since 2000-01-01). */
@@ -358,7 +371,7 @@ export function decodeNumericBinary(bytes: Uint8Array): string {
   }
 
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-  const ndigits = view.getInt16(0, false)
+  const ndigits = view.getUint16(0, false)
   const weight = view.getInt16(2, false)
   const sign = view.getUint16(4, false)
   const dscale = view.getUint16(6, false)
@@ -369,7 +382,7 @@ export function decodeNumericBinary(bytes: Uint8Array): string {
   if (sign !== NUMERIC_POS && sign !== NUMERIC_NEG) {
     throw new RangeError(`Unknown numeric sign flag: 0x${sign.toString(16)}`)
   }
-  if (ndigits < 0 || bytes.byteLength !== 8 + ndigits * 2) {
+  if (bytes.byteLength !== 8 + ndigits * 2) {
     throw new RangeError(
       `Invalid binary numeric length: ndigits=${ndigits}, bytes=${bytes.byteLength}`
     )
@@ -402,17 +415,7 @@ export function decodeNumericBinary(bytes: Uint8Array): string {
   return result
 }
 
-/** Splits decimal digits into base-10000 groups, zero-padded to a multiple of 4 on `padSide`. */
-function encodeBase10000Groups(digits: string, padSide: 'start' | 'end'): number[] {
-  const padLength = Math.ceil(digits.length / 4) * 4
-  const padded =
-    padSide === 'start' ? digits.padStart(padLength, '0') : digits.padEnd(padLength, '0')
-  const groups: number[] = []
-  for (let i = 0; i < padded.length; i += 4) {
-    groups.push(Number.parseInt(padded.slice(i, i + 4), 10))
-  }
-  return groups
-}
+const NUMERIC_DSCALE_MAX = 0x3fff
 
 function buildSpecialNumeric(sign: number): Uint8Array {
   const out = new Uint8Array(8)
@@ -421,7 +424,7 @@ function buildSpecialNumeric(sign: number): Uint8Array {
   return out
 }
 
-/** Encodes decimal string, number, or bigint into PostgreSQL binary `numeric` (base-10000). */
+/** Encodes decimal or scientific string, number, or bigint into PostgreSQL binary `numeric` (base-10000). */
 export function encodeNumericBinary(value: string | number | bigint): Uint8Array {
   const raw = String(value).trim()
   if (raw === 'NaN') return buildSpecialNumeric(NUMERIC_NAN)
@@ -430,21 +433,35 @@ export function encodeNumericBinary(value: string | number | bigint): Uint8Array
   }
   if (raw === '-Infinity') return buildSpecialNumeric(NUMERIC_NINF)
 
-  const match = /^([+-])?(?:(\d+)(?:\.(\d*))?|\.(\d+))$/.exec(raw)
+  const match = /^([+-])?(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/.exec(raw)
   if (!match) {
     throw new SyntaxError(`Invalid numeric value: ${raw}`)
   }
 
+  const exp = match[5] !== undefined ? Number(match[5]) : 0
+  if (!Number.isSafeInteger(exp)) {
+    throw new RangeError(`Numeric exponent out of range: ${raw}`)
+  }
+
   const isNeg = match[1] === '-'
-  const rawInt = (match[2] ?? '').replace(/^0+/, '')
+  const rawInt = match[2] ?? ''
   const rawFrac = match[3] ?? match[4] ?? ''
-  const dscale = rawFrac.length
+  const dscale = Math.max(0, rawFrac.length - exp)
+  if (!Number.isSafeInteger(dscale) || dscale > NUMERIC_DSCALE_MAX) {
+    throw new RangeError(`Numeric display scale out of range: ${raw}`)
+  }
 
-  // Strip trailing zeros from fractional part for compact base-10000 representation
-  const trimmedFrac = rawFrac.replace(/0+$/, '')
+  const allDigits = rawInt + rawFrac
+  let firstNonZero = -1
+  let lastNonZero = -1
+  for (let i = 0; i < allDigits.length; i++) {
+    if (allDigits[i] !== '0') {
+      if (firstNonZero === -1) firstNonZero = i
+      lastNonZero = i
+    }
+  }
 
-  if (rawInt.length === 0 && trimmedFrac.length === 0) {
-    // Numeric 0
+  if (firstNonZero === -1) {
     const out = new Uint8Array(8)
     const view = new DataView(out.buffer)
     view.setInt16(0, 0, false)
@@ -454,39 +471,33 @@ export function encodeNumericBinary(value: string | number | bigint): Uint8Array
     return out
   }
 
-  let digits: number[]
-  let weight: number
+  const sig = allDigits.slice(firstNonZero, lastNonZero + 1)
+  const msdPow = rawInt.length - 1 - firstNonZero + exp
+  const lsdPow = msdPow - (sig.length - 1)
+  const weight = Math.floor(msdPow / 4)
+  const minGroup = Math.floor(lsdPow / 4)
 
-  if (rawInt.length > 0) {
-    weight = Math.ceil(rawInt.length / 4) - 1
-    digits = encodeBase10000Groups(rawInt, 'start')
-    if (trimmedFrac.length > 0) {
-      digits = digits.concat(encodeBase10000Groups(trimmedFrac, 'end'))
-    }
-  } else {
-    // Only fractional digits (0.xxx)
-    let leadingZeros = 0
-    while (leadingZeros < trimmedFrac.length && trimmedFrac[leadingZeros] === '0') {
-      leadingZeros++
-    }
-    const skipGroups = Math.floor(leadingZeros / 4)
-    weight = -1 - skipGroups
-    digits = encodeBase10000Groups(trimmedFrac.slice(skipGroups * 4), 'end')
+  if (weight < -32768 || weight > 32767) {
+    throw new RangeError(`Numeric weight out of range: ${raw}`)
+  }
+  const numGroups = weight - minGroup + 1
+  if (numGroups > 0xffff) {
+    throw new RangeError(`Numeric digit count out of range: ${raw}`)
   }
 
-  // Strip any trailing zero base-10000 digits (already handled if int has trailing 0000 groups)
-  while (digits.length > 0 && digits[digits.length - 1] === 0) {
-    digits.pop()
-  }
+  const padLeft = 3 - (msdPow - weight * 4)
+  const padRight = lsdPow - minGroup * 4
+  const padded = `${'0'.repeat(padLeft)}${sig}${'0'.repeat(padRight)}`
 
-  const out = new Uint8Array(8 + digits.length * 2)
+  const out = new Uint8Array(8 + numGroups * 2)
   const view = new DataView(out.buffer)
-  view.setInt16(0, digits.length, false)
+  view.setUint16(0, numGroups, false)
   view.setInt16(2, weight, false)
   view.setUint16(4, isNeg ? NUMERIC_NEG : NUMERIC_POS, false)
   view.setUint16(6, dscale, false)
-  for (let i = 0; i < digits.length; i++) {
-    view.setUint16(8 + i * 2, digits[i]!, false)
+  for (let i = 0; i < numGroups; i++) {
+    const offset = i * 4
+    view.setUint16(8 + i * 2, Number(padded.slice(offset, offset + 4)), false)
   }
   return out
 }

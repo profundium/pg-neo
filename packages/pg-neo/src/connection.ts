@@ -21,7 +21,11 @@ import {
 } from './config.js'
 import { Cursor, type CursorOptions } from './cursor.js'
 import { BudgetExceededError, ConnectionError, ProtocolError, QueryAbortedError } from './errors.js'
-import { PreparedStatementCache, type PreparedStatementEntry } from './prepared-cache.js'
+import {
+  type PreparedFormatView,
+  PreparedStatementCache,
+  type PreparedStatementEntry,
+} from './prepared-cache.js'
 import { RowDecoder } from './row-decoder.js'
 import { checkTargetSessionAttrs } from './session-attrs.js'
 import {
@@ -118,6 +122,7 @@ export interface QueryRequest<T = Record<string, unknown>> {
   name?: string | undefined
   types?: ReadonlyArray<number> | undefined
   typeRegistry?: TypeRegistry | undefined
+  /** Request binary wire format for this query's parameters and result columns (overrides `ConnectionConfig.binaryMode`). */
   binary?: boolean | undefined
   prepare?: boolean | undefined
   rowMode?: RowMode | undefined
@@ -240,6 +245,7 @@ interface QueuedBatch {
   sawCancelError?: boolean | undefined
   pipelineError?: Error | undefined
   payload?: Buffer | undefined
+  closedStatementNames?: string[] | undefined
   cleanupAbort?: (() => void) | undefined
   rawHandler?: RawBatchHandler | undefined
   rawController?: RawBatchController | undefined
@@ -644,7 +650,7 @@ export class Connection implements AsyncDisposable {
         const allowPrepare =
           (req.prepare ?? !this.autoPrepareDisabledForSession) && !hasMultipleStatements(req.text)
         if (wantBinary && allowPrepare && !this.hasPreparedEntry(req, 1)) {
-          await this.ensurePrepared(req)
+          await this.ensurePrepared(req, undefined, { signal: options.signal })
           if (options.signal?.aborted) {
             throw new QueryAbortedError(
               'QUERY_ABORTED',
@@ -660,12 +666,13 @@ export class Connection implements AsyncDisposable {
       const promises: Array<Promise<QueryResult>> = []
       const steps: InternalStep[] = []
       const createdPending: Array<{ key: string; name: string }> = []
+      const evictedNames: string[] = []
       const enc = this.encoder.begin()
 
       try {
         this.emitPendingCloses(enc)
         for (const req of normalized) {
-          const step = this.encodeQueryIntoEncoder(enc, req, true)
+          const step = this.encodeQueryIntoEncoder(enc, req, true, evictedNames)
           if (step.saveToCache && step.cacheKey !== undefined && step.statementName) {
             createdPending.push({ key: step.cacheKey, name: step.statementName })
           }
@@ -687,10 +694,14 @@ export class Connection implements AsyncDisposable {
       } catch (err) {
         enc.reset()
         this.rollbackPendingEntries(createdPending)
+        for (let i = 0; i < evictedNames.length; i++) {
+          this.pendingCloseStatements.push(evictedNames[i]!)
+        }
         throw err
       }
 
       const payload = enc.flush()
+      const closedStatementNames = [...this.pendingCloseStatements, ...evictedNames]
       this.pendingCloseStatements.length = 0
       const batch: QueuedBatch = {
         kind: 'pipeline',
@@ -700,6 +711,7 @@ export class Connection implements AsyncDisposable {
         readyCount: 0,
         continueOnError,
         payload,
+        closedStatementNames: closedStatementNames.length > 0 ? closedStatementNames : undefined,
       }
 
       if (options.signal) {
@@ -1233,9 +1245,15 @@ export class Connection implements AsyncDisposable {
     stepRequest: StepRequest,
     attempt: number
   ): Promise<QueryResult<T>> {
+    const effectiveTimeout = stepRequest.timeoutMs ?? this.config.queryTimeoutMs
+    const hasTimeout = effectiveTimeout !== undefined && effectiveTimeout > 0
+    const deadlineMs = hasTimeout ? Date.now() + effectiveTimeout : undefined
     const stepRef: { step?: InternalStep } = {}
     try {
-      await this.ensurePrepared(stepRequest, stepRef)
+      await this.ensurePrepared(stepRequest, stepRef, {
+        signal: stepRequest.signal,
+        timeoutMs: effectiveTimeout,
+      })
     } catch (err) {
       const retryPromise = this.maybeRetrySingleStep<T>(stepRequest, stepRef.step, attempt, err)
       if (retryPromise !== undefined) {
@@ -1248,12 +1266,23 @@ export class Connection implements AsyncDisposable {
       if (stepRequest.signal?.aborted) {
         throw new QueryAbortedError('QUERY_ABORTED', 'Query aborted before sending', 'not-sent')
       }
+      if (deadlineMs !== undefined && deadlineMs - Date.now() <= 0) {
+        throw new QueryAbortedError(
+          'QUERY_TIMEOUT',
+          `Query exceeded timeout (${effectiveTimeout}ms)`,
+          'not-sent'
+        )
+      }
       this.assertUsableForQuery()
     } catch (err) {
       attachCallerStack(err)
       throw err
     }
-    return await this.dispatchSingleQuery<T>(stepRequest, attempt)
+    const timeoutBudget =
+      deadlineMs !== undefined
+        ? { remainingMs: Math.max(1, deadlineMs - Date.now()), totalMs: effectiveTimeout! }
+        : undefined
+    return await this.dispatchSingleQuery<T>(stepRequest, attempt, timeoutBudget)
   }
 
   private maybeRetrySingleStep<T>(
@@ -1361,17 +1390,23 @@ export class Connection implements AsyncDisposable {
 
   private dispatchSingleQuery<T>(
     stepRequest: StepRequest,
-    attempt: number
+    attempt: number,
+    timeoutBudget?: { remainingMs: number; totalMs: number }
   ): Promise<QueryResult<T>> {
-    const effectiveTimeout = stepRequest.timeoutMs ?? this.config.queryTimeoutMs
+    const configuredTimeout = stepRequest.timeoutMs ?? this.config.queryTimeoutMs
+    const effectiveTimeout = timeoutBudget?.remainingMs ?? configuredTimeout
+    const timeoutLabelMs = timeoutBudget?.totalMs ?? configuredTimeout
     const hasTimeout = effectiveTimeout !== undefined && effectiveTimeout > 0
 
     let step: InternalStep
     let payload: Buffer
     let pipelinable = false
+    let closedStatementNames: string[] | undefined
 
     const hasValues = stepRequest.values !== undefined && stepRequest.values.length > 0
-    const preferPrepared = stepRequest.prepare ?? !this.autoPrepareDisabledForSession
+    const preferPrepared =
+      (stepRequest.prepare ?? !this.autoPrepareDisabledForSession) &&
+      !hasMultipleStatements(stepRequest.text)
     const fastCached =
       !hasValues &&
       !stepRequest.name &&
@@ -1385,7 +1420,11 @@ export class Connection implements AsyncDisposable {
         : undefined
 
     if (fastCached !== undefined && !fastCached.pending) {
-      if (fastCached.zeroParamPayload === undefined) {
+      const wantBinary = stepRequest.binary ?? this.config.binaryMode
+      const registry = stepRequest.typeRegistry ?? this.config.typeRegistry
+      const isDefaultRegistry = registry === this.config.typeRegistry
+      const view = this.resolveEntryFormatView(fastCached, wantBinary, registry)
+      if (view.zeroParamPayload === undefined || !isDefaultRegistry) {
         const enc = this.encoder.begin()
         enc
           .bind({
@@ -1393,13 +1432,17 @@ export class Connection implements AsyncDisposable {
             statement: fastCached.name,
             paramFormats: EMPTY_PARAM_OIDS as (0 | 1)[],
             values: EMPTY_PARAM_VALUES as string[],
-            resultFormats: fastCached.resultFormats,
+            resultFormats: view.resultFormats,
           })
           .execute('', 0)
           .sync()
-        fastCached.zeroParamPayload = Buffer.from(enc.flush())
+        payload = Buffer.from(enc.flush())
+        if (isDefaultRegistry) {
+          view.zeroParamPayload = payload
+        }
+      } else {
+        payload = view.zeroParamPayload
       }
-      payload = fastCached.zeroParamPayload
       step = createInternalStep(
         stepRequest,
         'extended',
@@ -1407,17 +1450,16 @@ export class Connection implements AsyncDisposable {
         fastCached.name,
         false,
         fastCached.paramTypes,
-        fastCached.fields,
+        view.fields,
         true
       )
-      const registry = stepRequest.typeRegistry ?? this.config.typeRegistry
       const rowMode = stepRequest.rowMode ?? 'object'
       if (
-        fastCached.rowDecoder !== undefined &&
-        fastCached.rowDecoder.rowMode === rowMode &&
-        fastCached.rowDecoder.registry === registry
+        view.rowDecoder !== undefined &&
+        view.rowDecoder.rowMode === rowMode &&
+        view.rowDecoder.registry === registry
       ) {
-        step.rowDecoder = fastCached.rowDecoder
+        step.rowDecoder = view.rowDecoder
       }
       if (stepRequest.signal === undefined && !hasTimeout) {
         if (fastCached.pipelinableSql === undefined) {
@@ -1426,18 +1468,26 @@ export class Connection implements AsyncDisposable {
         pipelinable = fastCached.pipelinableSql
       }
     } else {
+      const evictedNames: string[] = []
       const enc = this.encoder.begin()
       try {
         this.emitPendingCloses(enc)
-        step = this.encodeQueryIntoEncoder(enc, stepRequest)
+        step = this.encodeQueryIntoEncoder(enc, stepRequest, false, evictedNames)
         if (step.mode !== 'simple') {
           enc.sync()
         }
       } catch (err) {
         enc.reset()
+        for (let i = 0; i < evictedNames.length; i++) {
+          this.pendingCloseStatements.push(evictedNames[i]!)
+        }
         throw err
       }
       payload = enc.flush()
+      const closed = [...this.pendingCloseStatements, ...evictedNames]
+      if (closed.length > 0) {
+        closedStatementNames = closed
+      }
       this.pendingCloseStatements.length = 0
       pipelinable =
         stepRequest.signal === undefined &&
@@ -1455,6 +1505,7 @@ export class Connection implements AsyncDisposable {
       readyCount: 0,
       continueOnError: false,
       payload,
+      closedStatementNames,
       pipelinable,
     }
 
@@ -1467,7 +1518,7 @@ export class Connection implements AsyncDisposable {
       }
       if (hasTimeout) {
         timer = setTimeout(
-          () => this.abortBatch(batch, 'QUERY_TIMEOUT', effectiveTimeout),
+          () => this.abortBatch(batch, 'QUERY_TIMEOUT', timeoutLabelMs),
           effectiveTimeout
         )
         timer.unref?.()
@@ -1509,8 +1560,13 @@ export class Connection implements AsyncDisposable {
 
   private async ensurePrepared(
     stepRequest: StepRequest,
-    stepRef?: { step?: InternalStep }
+    stepRef?: { step?: InternalStep },
+    preflight?: { signal?: AbortSignal | undefined; timeoutMs?: number | undefined }
   ): Promise<void> {
+    if (preflight?.signal?.aborted) {
+      throw new QueryAbortedError('QUERY_ABORTED', 'Query aborted before sending', 'not-sent')
+    }
+
     if (!stepRequest.hasExplicitText && stepRequest.name) {
       const existingByName = this.preparedCache.getByName(stepRequest.name)
       if (existingByName !== undefined) {
@@ -1534,6 +1590,7 @@ export class Connection implements AsyncDisposable {
     const stmtName = stepRequest.name || this.preparedCache.nextStatementName()
     const enc = this.encoder.begin()
     this.emitPendingCloses(enc)
+    const closedStatementNames = [...this.pendingCloseStatements]
     const dummyEntry: PreparedStatementEntry = {
       key: cacheKey,
       name: stmtName,
@@ -1546,6 +1603,7 @@ export class Connection implements AsyncDisposable {
     const evicted = this.preparedCache.set(dummyEntry)
     if (evicted !== undefined) {
       enc.close('S', evicted)
+      closedStatementNames.push(evicted)
     }
     if (stepRequest.hasExplicitText || !stepRequest.name) {
       enc.parse({ name: stmtName, query: sqlText, types: paramOids })
@@ -1582,6 +1640,35 @@ export class Connection implements AsyncDisposable {
       readyCount: 0,
       continueOnError: false,
       payload,
+      closedStatementNames: closedStatementNames.length > 0 ? closedStatementNames : undefined,
+    }
+
+    const preflightSignal = preflight?.signal
+    const preflightTimeout = preflight?.timeoutMs
+    const hasPreflightTimeout = preflightTimeout !== undefined && preflightTimeout > 0
+    if (preflightSignal !== undefined || hasPreflightTimeout) {
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const onAbort = () => this.abortBatch(batch, 'QUERY_ABORTED')
+
+      if (preflightSignal) {
+        preflightSignal.addEventListener('abort', onAbort, { once: true })
+      }
+      if (hasPreflightTimeout) {
+        timer = setTimeout(
+          () => this.abortBatch(batch, 'QUERY_TIMEOUT', preflightTimeout),
+          preflightTimeout
+        )
+        timer.unref?.()
+      }
+
+      step.cleanupAbort = () => {
+        if (timer !== undefined) {
+          clearTimeout(timer)
+          timer = undefined
+        }
+        preflightSignal?.removeEventListener('abort', onAbort)
+        step.cleanupAbort = undefined
+      }
     }
 
     this.enqueueBatch(batch)
@@ -1602,28 +1689,35 @@ export class Connection implements AsyncDisposable {
   private encodeQueryIntoEncoder(
     enc: MessageEncoder,
     stepRequest: StepRequest,
-    forceExtended = false
+    forceExtended = false,
+    evictedOut?: string[]
   ): InternalStep {
     const sqlText = stepRequest.text
     const values = stepRequest.values
     const hasValues = values !== undefined && values.length > 0
     const wantBinary = stepRequest.binary ?? this.config.binaryMode
+    const multiStatement = hasMultipleStatements(sqlText)
     const preferPrepared =
-      (stepRequest.prepare ?? !this.autoPrepareDisabledForSession) &&
-      !hasMultipleStatements(sqlText)
+      (stepRequest.prepare ?? !this.autoPrepareDisabledForSession) && !multiStatement
 
     // Execute an already-prepared statement by name alone (e.g. `{ name, values }`)
     if (!stepRequest.hasExplicitText && stepRequest.name) {
       return this.encodeNamedOnlyQuery(enc, stepRequest, wantBinary)
     }
 
-    // Simple Query fast path: no params, no explicit name, no binary, and either prepare disabled or multi-statement
-    if (!forceExtended && !hasValues && !stepRequest.name && !wantBinary && !preferPrepared) {
+    // Multi-statement SQL without params or explicit name must use Simple Query ('Q'),
+    // because PostgreSQL Extended Query Parse forbids multiple commands in one statement.
+    if (
+      !forceExtended &&
+      !hasValues &&
+      !stepRequest.name &&
+      (multiStatement || (!wantBinary && !preferPrepared))
+    ) {
       enc.query(sqlText)
       return createInternalStep(stepRequest, 'simple')
     }
 
-    return this.encodeExtendedQuery(enc, stepRequest, wantBinary, preferPrepared)
+    return this.encodeExtendedQuery(enc, stepRequest, wantBinary, preferPrepared, evictedOut)
   }
 
   private encodeNamedOnlyQuery(
@@ -1646,24 +1740,34 @@ export class Connection implements AsyncDisposable {
     )
 
     if (activeCached !== undefined) {
+      const view = this.resolveEntryFormatView(activeCached, wantBinary, registry)
       enc
         .bind({
           portal: '',
           statement: activeCached.name,
           paramFormats,
           values: paramValues,
-          resultFormats: activeCached.resultFormats,
+          resultFormats: view.resultFormats,
         })
         .execute('', 0)
-      return createInternalStep(
+      const step = createInternalStep(
         stepRequest,
         'extended',
         activeCached.key,
         activeCached.name,
         false,
         activeCached.paramTypes,
-        activeCached.fields
+        view.fields
       )
+      const rowMode = stepRequest.rowMode ?? 'object'
+      if (
+        view.rowDecoder !== undefined &&
+        view.rowDecoder.rowMode === rowMode &&
+        view.rowDecoder.registry === registry
+      ) {
+        step.rowDecoder = view.rowDecoder
+      }
+      return step
     }
 
     // Statement not in client cache (e.g. SQL `PREPARE`) -> Describe + Bind + Execute without Parse
@@ -1684,7 +1788,8 @@ export class Connection implements AsyncDisposable {
     enc: MessageEncoder,
     stepRequest: StepRequest,
     wantBinary: boolean,
-    preferPrepared: boolean
+    preferPrepared: boolean,
+    evictedOut?: string[]
   ): InternalStep {
     const sqlText = stepRequest.text
     const formatForParams: WireFormat = wantBinary ? 1 : 0
@@ -1707,13 +1812,14 @@ export class Connection implements AsyncDisposable {
 
     if (cached !== undefined) {
       // Cache hit -> 1 RTT Bind + Execute (no Parse/Describe!)
+      const view = this.resolveEntryFormatView(cached, wantBinary, registry)
       enc
         .bind({
           portal: '',
           statement: cached.name,
           paramFormats,
           values: paramValues,
-          resultFormats: cached.resultFormats,
+          resultFormats: view.resultFormats,
         })
         .execute('', 0)
       const step = createInternalStep(
@@ -1723,16 +1829,16 @@ export class Connection implements AsyncDisposable {
         cached.name,
         false,
         cached.paramTypes,
-        cached.fields,
+        view.fields,
         usedAutoPrepare
       )
       const rowMode = stepRequest.rowMode ?? 'object'
       if (
-        cached.rowDecoder !== undefined &&
-        cached.rowDecoder.rowMode === rowMode &&
-        cached.rowDecoder.registry === registry
+        view.rowDecoder !== undefined &&
+        view.rowDecoder.rowMode === rowMode &&
+        view.rowDecoder.registry === registry
       ) {
-        step.rowDecoder = cached.rowDecoder
+        step.rowDecoder = view.rowDecoder
       }
       return step
     }
@@ -1756,6 +1862,7 @@ export class Connection implements AsyncDisposable {
       })
       if (evicted !== undefined) {
         enc.close('S', evicted)
+        evictedOut?.push(evicted)
       }
     }
 
@@ -1962,6 +2069,11 @@ export class Connection implements AsyncDisposable {
     if (qIdx !== -1) {
       this.queue.splice(qIdx, 1)
       const err = new QueryAbortedError(code, msg, 'not-sent')
+      if (batch.closedStatementNames !== undefined) {
+        for (let i = 0; i < batch.closedStatementNames.length; i++) {
+          this.pendingCloseStatements.push(batch.closedStatementNames[i]!)
+        }
+      }
       for (const step of batch.steps) {
         if (step.saveToCache && step.cacheKey !== undefined && step.statementName) {
           this.clearPendingEntry(step.cacheKey, step.statementName)
@@ -2327,19 +2439,20 @@ export class Connection implements AsyncDisposable {
         : step.rowCount === null && step.seenRowCount > 0
           ? step.seenRowCount
           : step.rowCount
+    const resultFields = step.fields.length > 0 ? step.fields.map((f) => ({ ...f })) : step.fields
     const result: QueryResult<unknown> =
       parsed.oid !== null
         ? {
             command: parsed.command,
             rowCount,
             oid: parsed.oid,
-            fields: step.fields,
+            fields: resultFields,
             rows: step.rows,
           }
         : {
             command: parsed.command,
             rowCount,
-            fields: step.fields,
+            fields: resultFields,
             rows: step.rows,
           }
     this.completeStepWithResult(batch, step, result, true)
@@ -2492,24 +2605,60 @@ export class Connection implements AsyncDisposable {
     }
   }
 
+  private resolveEntryFormatView(
+    entry: PreparedStatementEntry,
+    wantBinary: boolean,
+    registry: TypeRegistry
+  ): PreparedFormatView {
+    if (registry !== this.config.typeRegistry) {
+      const resultFormats: WireFormat[] = wantBinary
+        ? entry.fields.map((f) => (registry.hasBinaryCodec(f.dataTypeID) ? 1 : 0))
+        : entry.fields.map(() => 0)
+      return {
+        resultFormats,
+        fields: entry.fields.map((f, i) => ({ ...f, format: resultFormats[i] ?? 0 })),
+      }
+    }
+
+    if (!wantBinary) {
+      if (entry.textView === undefined) {
+        const resultFormats: WireFormat[] = entry.fields.map(() => 0)
+        const fields = entry.fields.map((f) => ({ ...f, format: 0 as const }))
+        entry.textView = { fields, resultFormats }
+      }
+      return entry.textView
+    }
+
+    if (entry.binaryView === undefined) {
+      const resultFormats: WireFormat[] = entry.fields.map((f) =>
+        registry.hasBinaryCodec(f.dataTypeID) ? 1 : 0
+      )
+      const fields = entry.fields.map((f, i) => ({ ...f, format: resultFormats[i] ?? 0 }))
+      entry.binaryView = { fields, resultFormats }
+    }
+    return entry.binaryView
+  }
+
   private maybeSavePreparedEntry(step: InternalStep): void {
     if (!step.saveToCache || step.cacheKey === undefined || !step.statementName) return
 
     const wantBinary = step.request.binary ?? this.config.binaryMode
     const registry = step.request.typeRegistry ?? this.config.typeRegistry
-    const resultFormats: WireFormat[] = wantBinary
-      ? step.fields.map((f) => (registry.hasBinaryCodec(f.dataTypeID) ? 1 : 0))
-      : step.fields.map(() => 0)
-
-    this.preparedCache.set({
+    const baseFields = step.fields.map((f) => ({ ...f, format: 0 as const }))
+    const entry: PreparedStatementEntry = {
       key: step.cacheKey,
       name: step.statementName,
       sql: step.request.text,
       paramTypes: step.paramTypes,
-      fields: step.fields.map((f, i) => ({ ...f, format: resultFormats[i] ?? 0 })),
-      resultFormats,
+      fields: baseFields,
+      resultFormats: baseFields.map(() => 0 as const),
       pending: false,
-    })
+    }
+    if (step.request.typeRegistry === undefined) {
+      this.resolveEntryFormatView(entry, wantBinary, registry)
+    }
+
+    this.preparedCache.set(entry)
   }
 
   private rowDecoderFor(step: InternalStep): RowDecoder {
@@ -2563,8 +2712,12 @@ export class Connection implements AsyncDisposable {
           (step.request.rowMode ?? 'object') === 'object'
         ) {
           const entry = this.preparedCache.get(step.cacheKey)
-          if (entry !== undefined && !entry.pending && entry.fields === step.fields) {
-            entry.rowDecoder = decoder
+          if (entry !== undefined && !entry.pending) {
+            if (entry.textView?.fields === step.fields) {
+              entry.textView.rowDecoder = decoder
+            } else if (entry.binaryView?.fields === step.fields) {
+              entry.binaryView.rowDecoder = decoder
+            }
           }
         }
       }

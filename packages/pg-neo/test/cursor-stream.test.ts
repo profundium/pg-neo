@@ -632,4 +632,67 @@ describe('escape helpers & native Cursor / QueryStream / Connection extras', () 
       await new Promise<void>((resolve) => proxy.close(() => resolve()))
     }
   })
+
+  it('respects Cursor binaryMode independently when sharing preparedCache with Connection.query', async () => {
+    const observedResultFormats: number[][] = []
+    const fields = [makeField('n', 23, 0, 1)]
+    const { port } = await startServer({
+      onDescribe: () => ({ fields }),
+      onQuery: ({ resultFormats }) => {
+        observedResultFormats.push([...resultFormats])
+        const isBinary = resultFormats[0] === 1
+        return {
+          fields,
+          rows: [[isBinary ? Buffer.from([0, 0, 0, 77]) : '77']],
+          command: 'SELECT 1',
+        }
+      },
+    })
+
+    const conn = await openConnection(port, { binaryMode: false })
+    // Populate cache via Connection.query in text mode
+    await expect(conn.query<{ n: number }>('SELECT SHARED_CURSOR_CACHE')).resolves.toMatchObject({
+      rows: [{ n: 77 }],
+    })
+    // Cursor with binaryMode: true reuses prepared statement but requests binary format
+    const curBin = conn.cursor<{ n: number }>('SELECT SHARED_CURSOR_CACHE', [], {
+      binaryMode: true,
+    })
+    await expect(curBin.read(1)).resolves.toEqual([{ n: 77 }])
+    await curBin.close()
+
+    expect(observedResultFormats).toEqual([[0], [1]])
+  })
+
+  it('recovers cleanly without wedging connection when cursor binary param encoding throws on cold or warm cache', async () => {
+    const fields = [makeField('v', 20, 0, 1)]
+    const { port } = await startServer({
+      onDescribe: (sql) => ({
+        fields,
+        paramTypes: sql.includes('$1') ? [20] : [],
+      }),
+      onQuery: ({ resultFormats }) => ({
+        fields,
+        rows: [[resultFormats[0] === 1 ? Buffer.from([0, 0, 0, 0, 0, 0, 0, 1]) : '1']],
+        command: 'SELECT 1',
+      }),
+    })
+
+    const conn = await openConnection(port, { binaryMode: true })
+
+    // 1. Cold cache: Describe(S) returns int8 param OID, then encodeInt8Binary('0x10') throws SyntaxError
+    const coldCur = conn.cursor('SELECT $1::int8 AS v', ['0x10'])
+    await expect(coldCur.read(1)).rejects.toThrow(SyntaxError)
+    await expect(coldCur.close()).resolves.toBeUndefined()
+    await expect(conn.query('SELECT 1')).resolves.toMatchObject({ command: 'SELECT' })
+
+    // 2. Warm cache: cached int8 param OID, encodeInt8Binary('0x10') throws synchronously in handleStart
+    await expect(conn.query('SELECT $1::int8 AS v', ['1'])).resolves.toMatchObject({
+      command: 'SELECT',
+    })
+    const warmCur = conn.cursor('SELECT $1::int8 AS v', ['0x10'])
+    await expect(warmCur.read(1)).rejects.toThrow(SyntaxError)
+    await expect(warmCur.close()).resolves.toBeUndefined()
+    await expect(conn.query('SELECT 1')).resolves.toMatchObject({ command: 'SELECT' })
+  })
 })

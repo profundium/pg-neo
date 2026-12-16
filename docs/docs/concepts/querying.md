@@ -4,7 +4,7 @@
 
 ## Simple vs Extended queries
 
-When you pass SQL without `values`, `name`, or `binary` **and** either `prepare: false` is set or the SQL string contains multiple semicolon-separated statements, `pg-neo` uses the Simple Query protocol (emitting per-statement results via `onSimpleResult` when supplied). Otherwise—including single-statement SQL strings under default `prepare: { max: 256 }` or whenever `values`, `binary`, or `name` are present—`pg-neo` runs Extended Query:
+For `conn.query()` and `pool.query()`, when you pass SQL without `values` or `name` **and** either the SQL contains multiple semicolon-separated statements (regardless of `binaryMode` or `binary`) or `prepare: false` is set without `binaryMode`/`binary`, `pg-neo` uses the Simple Query protocol (emitting per-statement results via `onSimpleResult` when supplied). Otherwise—including `pipeline()` calls, single-statement SQL strings under default `prepare: { max: 256 }`, or whenever `values`, `binary`, or `name` are present—`pg-neo` runs Extended Query:
 
 ```ts
 // Single-statement SQL (uses Extended Query when auto-prepare is active, or Simple Query with prepare: false)

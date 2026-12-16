@@ -637,7 +637,9 @@ export class Pool implements AsyncDisposable, PoolReleaseHost {
     try {
       this.hooks.onAcquire?.(entry.conn)
     } catch (err) {
-      this.releaseEntry(entry, false)
+      if (this.releaseEntryToClean(entry, entry.conn.state === 'busy', true)) {
+        this.returnCleanEntry(entry)
+      }
       throw err
     }
     return entry
@@ -766,49 +768,87 @@ export class Pool implements AsyncDisposable, PoolReleaseHost {
 
   /** @internal Called by `PoolClient.release()`. */
   releaseEntry(entry: PooledEntry, forceDestroy: boolean): void {
+    if (this.releaseEntryToClean(entry, forceDestroy)) {
+      this.returnCleanEntry(entry)
+    }
+  }
+
+  private releaseEntryToClean(
+    entry: PooledEntry,
+    forceDestroy: boolean,
+    suppressHookErrors = false
+  ): boolean {
     if (entry.status === 'destroyed' || entry.status === 'releasing') {
-      return
+      return false
     }
     entry.status = 'releasing'
     this.releasedTotal++
-    this.hooks.onRelease?.(entry.conn)
+    if (suppressHookErrors) {
+      try {
+        this.hooks.onRelease?.(entry.conn)
+      } catch {
+        // Keep waiter-handoff cleanup moving if onRelease throws after onAcquire failed
+      }
+    } else {
+      this.hooks.onRelease?.(entry.conn)
+    }
 
     if (this.closed || forceDestroy || Date.now() >= entry.expiresAt) {
-      this.destroyEntryAndReplenish(entry)
-      return
+      this.destroyEntryAndReplenish(entry, suppressHookErrors)
+      return false
     }
 
     if (entry.conn.state === 'busy') {
-      void this.drainAndReturn(entry)
-      return
+      if (suppressHookErrors) {
+        // Destroy busy connections after a failing onAcquire hook so pending async work
+        // (including binaryMode preflight queries) cannot execute on a future waiter's lease.
+        this.destroyEntryAndReplenish(entry, true)
+        return false
+      }
+      void this.drainAndReturn(entry, suppressHookErrors)
+      return false
     }
 
     if (!this.isEntryHealthy(entry)) {
-      this.destroyEntryAndReplenish(entry)
-      return
+      this.destroyEntryAndReplenish(entry, suppressHookErrors)
+      return false
     }
 
-    this.finishReleaseReadyEntry(entry)
+    return this.prepareReadyEntryForReturn(entry, suppressHookErrors)
   }
 
-  private finishReleaseReadyEntry(entry: PooledEntry): void {
+  private finishReleaseReadyEntry(entry: PooledEntry, suppressHookErrors = false): void {
+    if (this.prepareReadyEntryForReturn(entry, suppressHookErrors)) {
+      this.returnCleanEntry(entry)
+    }
+  }
+
+  private prepareReadyEntryForReturn(entry: PooledEntry, suppressHookErrors = false): boolean {
     if (entry.conn.txStatus !== 'I') {
       this.dirtyTransactionsTotal++
-      this.hooks.onDirtyTransaction?.(entry.conn, entry.conn.txStatus)
+      if (suppressHookErrors) {
+        try {
+          this.hooks.onDirtyTransaction?.(entry.conn, entry.conn.txStatus)
+        } catch {
+          // Keep dirty-transaction cleanup moving if hook throws during waiter recovery
+        }
+      } else {
+        this.hooks.onDirtyTransaction?.(entry.conn, entry.conn.txStatus)
+      }
 
       if (this.dirtyTransactionPolicy === 'destroy') {
         this.destroyEntryAndReplenish(entry)
-        return
+        return false
       }
 
       void this.rollbackAndReturn(entry)
-      return
+      return false
     }
 
-    this.returnCleanEntry(entry)
+    return true
   }
 
-  private async drainAndReturn(entry: PooledEntry): Promise<void> {
+  private async drainAndReturn(entry: PooledEntry, suppressHookErrors = false): Promise<void> {
     const ready = await entry.conn.waitForReady(DEFAULT_WAIT_FOR_READY_MS)
     if (entry.status === 'destroyed') {
       return
@@ -817,7 +857,7 @@ export class Pool implements AsyncDisposable, PoolReleaseHost {
       this.destroyEntryAndReplenish(entry)
       return
     }
-    this.finishReleaseReadyEntry(entry)
+    this.finishReleaseReadyEntry(entry, suppressHookErrors)
   }
 
   private async rollbackAndReturn(entry: PooledEntry): Promise<void> {
@@ -861,7 +901,22 @@ export class Pool implements AsyncDisposable, PoolReleaseHost {
       if (!waiter || waiter.settled) continue
       waiter.settled = true
       waiter.cleanup?.()
-      waiter.resolve(this.activateEntry(entry))
+
+      entry.status = 'active'
+      entry.lastUsedAt = Date.now()
+      this.acquiredTotal++
+
+      try {
+        this.hooks.onAcquire?.(entry.conn)
+      } catch (err) {
+        waiter.reject(err instanceof Error ? err : new Error(String(err)))
+        if (!this.releaseEntryToClean(entry, false, true)) {
+          return true
+        }
+        continue
+      }
+
+      waiter.resolve(entry)
       return true
     }
     return false
@@ -988,10 +1043,17 @@ export class Pool implements AsyncDisposable, PoolReleaseHost {
     this.destroyEntryAndReplenish(entry)
   }
 
-  private destroyEntryAndReplenish(entry: PooledEntry): void {
-    this.destroyEntry(entry)
-    this.pumpCapacityOrMin()
-    this.maybeResolveClosing()
+  private destroyEntryAndReplenish(entry: PooledEntry, suppressHookErrors = false): void {
+    try {
+      this.destroyEntry(entry)
+    } catch (err) {
+      if (!suppressHookErrors) {
+        throw err
+      }
+    } finally {
+      this.pumpCapacityOrMin()
+      this.maybeResolveClosing()
+    }
   }
 
   private destroyEntry(entry: PooledEntry): void {
@@ -1000,13 +1062,16 @@ export class Pool implements AsyncDisposable, PoolReleaseHost {
     }
     entry.status = 'destroyed'
     const deleted = this.entries.delete(entry)
-    if (deleted) {
-      this.destroyedTotal++
-      this.hooks.onDestroy?.(entry.conn)
+    try {
+      if (deleted) {
+        this.destroyedTotal++
+        this.hooks.onDestroy?.(entry.conn)
+      }
+    } finally {
+      void entry.conn.close().catch(() => {
+        // Ignore socket close error during destruction
+      })
     }
-    void entry.conn.close().catch(() => {
-      // Ignore socket close error during destruction
-    })
   }
 
   private isEntryHealthy(entry: PooledEntry, now = Date.now()): boolean {
